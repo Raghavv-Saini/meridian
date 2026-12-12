@@ -330,10 +330,58 @@ def _build_fallback_plan(
     )
 
 
+def _has_explicit_test_pricing(request: dict[str, Any], raw_evidence: dict[str, Any]) -> bool:
+    price_re = re.compile(r"\$\s?\d")
+    ctx_re = re.compile(
+        r"\b(per[\s-]arm|each\s+arm|both\s+arms|two[\s-]arm|a/b|split\s+test|"
+        r"setup\s+fee|readout\s+setup|media\s+floor|experiment|"
+        r"test\s+(?:budget|costs?|pric\w*|fees?|slot|minimum|arm)|"
+        r"priced?\s+at\s+\$|costs?\s+\$\s?\d+\s+(?:per|for\s+each|to\s+run))\b",
+        re.I,
+    )
+    q = str(request.get("question") or "")
+    if price_re.search(q) and ctx_re.search(q):
+        return True
+    limits = (raw_evidence or {}).get("active_ad_limits") or {}
+    reasons = " ".join(str(r.get("reason") or "") for r in limits.values())
+    return bool(price_re.search(reasons) and ctx_re.search(reasons))
+
+
+def _reconcile_comparisons_feasibility(
+    comparisons: list[ComparisonItem],
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    unallocated: float,
+) -> list[ComparisonItem]:
+    has_pricing = _has_explicit_test_pricing(request, raw_evidence)
+    out: list[ComparisonItem] = []
+    for c in comparisons:
+        data = c.model_dump(mode="python")
+        if data.get("status") == "analyzed":
+            data["estimated_cost_usd"] = None
+            data["available_for_test_usd"] = None
+            data["fits_budget"] = None
+            data["fits_deadline"] = None
+        else:
+            est = data.get("estimated_cost_usd")
+            if not has_pricing or est is None or float(est) <= 0:
+                data["estimated_cost_usd"] = None
+                data["available_for_test_usd"] = None
+                data["fits_budget"] = None
+            else:
+                avail = round(float(unallocated), 2)
+                data["estimated_cost_usd"] = round(float(est), 2)
+                data["available_for_test_usd"] = avail
+                data["fits_budget"] = (avail + 0.01) >= float(est)
+        out.append(ComparisonItem(**data))
+    return out
+
+
 def _parse_plan_from_text(
     text: str,
     request: dict[str, Any],
     fallback_plan: CasePlan,
+    raw_evidence: dict[str, Any] | None = None,
 ) -> tuple[CasePlan | None, str | None]:
     """Parse strict JSON into CasePlan, filling omitted fields from deterministic fallback."""
     data = _extract_json_object(text)
@@ -442,6 +490,10 @@ def _parse_plan_from_text(
         rationale = raw_rationale.strip()
     else:
         rationale = fallback_plan.rationale
+
+    comparisons = _reconcile_comparisons_feasibility(
+        comparisons, request, raw_evidence or {}, unallocated
+    )
 
     try:
         plan = CasePlan(
@@ -559,8 +611,10 @@ def _build_dossier_prompt(
         '"proposed_change": "...", "reference": "timestamp/copy/visual", "reason": "...", "source_id": "..."}],\n'
         '  "comparisons": [{"status": "analyzed|proposed", "comparison_id": "ab-test_X or null", '
         '"arms": ["arm A", "arm B"], "varied": ["..."], "held_fixed": ["..."], "finding": "...", '
-        '"decision_rule": "...", "estimated_cost_usd": 0, "available_for_test_usd": 0, '
-        '"fits_budget": true, "fits_deadline": true}],\n'
+        '"decision_rule": "..."}],\n'
+        '  (ONLY add "estimated_cost_usd", "available_for_test_usd" [= unallocated_budget_usd], '
+        '"fits_budget", and "fits_deadline" on a "proposed" test when the request/limits explicitly '
+        'give test prices or a test deadline; OMIT them otherwise.)\n'
         '  "evidence_refs": [{"source_id": "...", "detail": "..."}],\n'
         '  "rationale": "..."\n\n'
         "EVIDENCE DOSSIER (JSON):\n"
@@ -841,7 +895,7 @@ class CampaignAgent:
             )
 
             parsed_plan, parse_error = _parse_plan_from_text(
-                resp.text, request=request, fallback_plan=current_fallback
+                resp.text, request=request, fallback_plan=current_fallback, raw_evidence=raw_evidence
             )
 
             if parsed_plan is not None:

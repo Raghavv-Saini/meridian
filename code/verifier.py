@@ -22,7 +22,10 @@ _TEST_PRICE_CONTEXT_RE = re.compile(
     r"priced?\s+at\s+\$|costs?\s+\$\s?\d+\s+(?:per|for\s+each|to\s+run))\b",
     re.I,
 )
-_TIMESTAMP_RE = re.compile(r"timestamp|\b\d{1,2}:\d{2}\b|\bat\s+\d+\s*s\b|\bsecond\s+\d+\b|\bseconds?\b", re.I)
+_TIMESTAMP_RE = re.compile(
+    r"timestamp|\b\d{1,2}:\d{2}\b|\bat\s+\d+\s*s\b|\b\d+\s*seconds?\b|\bopening[\s-]shot\b",
+    re.I,
+)
 
 
 # ----------------------------------------------------------------------------- helpers

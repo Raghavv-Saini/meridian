@@ -15,6 +15,7 @@ CODE_DIR = Path(__file__).resolve().parent
 # Approximate USD per 1M tokens (input, output) for Google AI Studio Gemini models.
 # Used by usage_report.md; unknown models fall back to default flash pricing with a note.
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-3.1-flash-lite": (0.10, 0.40),
     "gemini-3.5-flash-lite": (0.10, 0.40),
     "gemini-3.5-flash": (0.30, 2.50),
     "gemini-3.6-flash": (0.30, 2.50),
