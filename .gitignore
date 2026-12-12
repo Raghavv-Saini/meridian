@@ -1,0 +1,36 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Challenge logs, traces, and generated submission artifacts (keep out of VCS per AGENTS.md)
+log.txt
+agent-trace/
+agent-trace.zip
+chat_transcript.zip
+code.zip
+output.csv
+submission-stage/
+
+# Runtime caches, checkpoints, and scored traces
+code/.cache/
+code/.checkpoints/
+code/traces/
+code/evaluation/evaluation.md
+code/evaluation/usage_report.md
+
+# OS / Editor
+.DS_Store
+*.swp
+.vscode/
+.idea/
