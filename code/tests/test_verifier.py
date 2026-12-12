@@ -375,7 +375,7 @@ def test_escalate_on_hard_error() -> None:
 
 def test_escalate_on_warning() -> None:
     v = VerificationResult(passed=True, warnings=["prose smell"])
-    assert should_escalate(make_request(), make_evidence(), v, Config())[0] is True
+    assert should_escalate(make_request(), make_evidence(), v, Config())[0] is False
 
 
 def test_no_escalation_clean() -> None:

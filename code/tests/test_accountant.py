@@ -21,6 +21,12 @@ def _store_and_samples():
     return store, samples
 
 
+def _store_and_scored():
+    store = EvidenceStore(DATASET_DIR)
+    scored = {r["case_id"]: r for r in store.load_requests(DATASET_DIR / "marketing_requests.csv")}
+    return store, scored
+
+
 def test_37_sample_accountant_calibration_exact_match():
     assert run_accountant(case_filter=None, verbose=False) == 0
     store, samples = _store_and_samples()
@@ -187,3 +193,255 @@ def test_partial_window_blocks_funding():
     plan = solve_allocation(req, metrics, raw)
     assert plan["allocations"] == []
     assert plan["unallocated_budget_usd"] == 100
+
+
+def test_case_36_question_embedded_per_ad_contribution():
+    store, scored = _store_and_scored()
+    req = scored["case_36"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    assert by_ad["ad_09"]["primary"]["status"] == "confirmed"
+    assert by_ad["ad_09"]["primary"]["value"] == 4819.36
+    assert by_ad["ad_11"]["primary"]["status"] == "confirmed"
+    assert by_ad["ad_11"]["primary"]["value"] == 4259.36
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_09", "scope": {"scope_id": "scope_1379"}, "allocation_usd": 125}
+    ]
+    assert plan["unallocated_budget_usd"] == 0
+
+
+def test_case_59_full_budget_projected_net_value():
+    store, scored = _store_and_scored()
+    req = scored["case_59"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    assert by_ad["ad_101"]["primary"] == {
+        "name": "net_value",
+        "value": 46.65,
+        "unit": "USD",
+        "status": "projected",
+    }
+    assert by_ad["ad_101"]["projected_outcomes"] == 21
+    assert by_ad["ad_102"]["primary"] == {
+        "name": "net_value",
+        "value": 26.0,
+        "unit": "USD",
+        "status": "projected",
+    }
+    assert by_ad["ad_102"]["projected_outcomes"] == 28
+
+    plan = solve_allocation(req, metrics, raw)
+    assert len(plan["allocations"]) == 1
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_101", "scope": {"scope_id": "scope_340"}, "allocation_usd": 135}
+    ]
+    assert plan["unallocated_budget_usd"] == 0
+
+
+def test_case_145_full_budget_projected_net_value():
+    store, scored = _store_and_scored()
+    req = scored["case_145"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    assert by_ad["ad_92"]["primary"]["status"] == "projected"
+    assert by_ad["ad_92"]["primary"]["value"] == 343.0
+    assert by_ad["ad_92"]["projected_outcomes"] == 18
+    assert by_ad["ad_93"]["primary"]["status"] == "projected"
+    assert by_ad["ad_93"]["primary"]["value"] == 259.0
+    assert by_ad["ad_93"]["projected_outcomes"] == 24
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_92", "scope": {"scope_id": "scope_389"}, "allocation_usd": 125}
+    ]
+    assert plan["unallocated_budget_usd"] == 0
+
+
+def test_case_518_full_budget_projected_net_value():
+    store, scored = _store_and_scored()
+    req = scored["case_518"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    assert by_ad["ad_127"]["primary"]["status"] == "projected"
+    assert by_ad["ad_127"]["primary"]["value"] == 70.95
+    assert by_ad["ad_127"]["projected_outcomes"] == 31
+    assert by_ad["ad_128"]["primary"]["status"] == "projected"
+    assert by_ad["ad_128"]["primary"]["value"] == 50.6
+    assert by_ad["ad_128"]["projected_outcomes"] == 39
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_127", "scope": {"scope_id": "scope_594"}, "allocation_usd": 160}
+    ]
+    assert plan["unallocated_budget_usd"] == 0
+
+
+def test_case_626_full_budget_projected_net_value():
+    store, scored = _store_and_scored()
+    req = scored["case_626"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    assert by_ad["ad_81"]["primary"]["status"] == "projected"
+    assert by_ad["ad_81"]["primary"]["value"] == 109.1
+    assert by_ad["ad_81"]["projected_outcomes"] == 26
+    assert by_ad["ad_82"]["primary"]["status"] == "projected"
+    assert by_ad["ad_82"]["primary"]["value"] == 27.0
+    assert by_ad["ad_82"]["projected_outcomes"] == 34
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_81", "scope": {"scope_id": "scope_649"}, "allocation_usd": 160}
+    ]
+    assert plan["unallocated_budget_usd"] == 0
+
+
+def test_case_470_full_budget_projected_all_negative_unallocated():
+    store, scored = _store_and_scored()
+    req = scored["case_470"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    assert by_ad["ad_101"]["primary"]["status"] == "projected"
+    assert by_ad["ad_101"]["primary"]["value"] == -35.25
+    assert by_ad["ad_102"]["primary"]["status"] == "projected"
+    assert by_ad["ad_102"]["primary"]["value"] == -44.0
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == []
+    assert plan["unallocated_budget_usd"] == 135
+
+
+def test_net_value_unavailable_when_no_contribution_and_future_effective_date_ignored():
+    req = {
+        "case_id": "synth_unavail_nv",
+        "campaign_id": "campaign_01",
+        "question": (
+            "The signed contribution terms published and effective on 2026-06-15 "
+            "are $22 per qualifying unit for ad_09 and $25 for ad_11."
+        ),
+        "as_of": "2026-06-10",
+        "budget_usd": 100.0,
+        "objective": "net_value",
+        "success_event": "order",
+        "outcome_value_usd": None,
+        "incentive_cost_usd": 1.0,
+        "secondary_metric": "return_rate",
+        "secondary_operator": "<=",
+        "secondary_limit_pct": 10.0,
+    }
+    raw = {
+        "brief_text": "",
+        "scopes": [{"scope_id": "s1", "eligible": 1, "max_spend_usd": 100.0}],
+        "deliveries": [
+            {"delivery_id": "d1", "scope_id": "s1", "ad_id": "ad_09", "spend_usd": 50.0, "ad_source": "campaign", "delivery_date": "2026-06-01"},
+            {"delivery_id": "d2", "scope_id": "s1", "ad_id": "ad_11", "spend_usd": 50.0, "ad_source": "campaign", "delivery_date": "2026-06-01"},
+        ],
+        "outcomes_latest": {
+            ("d1", "order"): {"report_id": "o1", "delivery_id": "d1", "event": "order", "stage": "outcome", "count": 10, "reported_on": "2026-06-05", "settles_on": None},
+            ("d2", "order"): {"report_id": "o2", "delivery_id": "d2", "event": "order", "stage": "outcome", "count": 8, "reported_on": "2026-06-05", "settles_on": None},
+        },
+        "secondary_latest": {
+            ("d1", "return_rate"): {"report_id": "sec1", "delivery_id": "d1", "metric": "return_rate", "numerator": 0, "denominator": 10, "window_days": 7, "reported_on": "2026-06-05", "settles_on": None},
+            ("d2", "return_rate"): {"report_id": "sec2", "delivery_id": "d2", "metric": "return_rate", "numerator": 0, "denominator": 8, "window_days": 7, "reported_on": "2026-06-05", "settles_on": None},
+        },
+        "active_ad_limits": {},
+        "ab_tests": [],
+    }
+    # Effective date 2026-06-15 > as_of 2026-06-10 -> contribution unavailable, NEVER false confirmed -spend
+    metrics = compute_decision_metrics(req, raw)
+    for m in metrics:
+        assert m["primary"]["status"] == "unavailable"
+        assert m["primary"]["value"] is None
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == []
+    assert plan["unallocated_budget_usd"] == 100
+
+    # Passing explicit contribution_by_ad to compute_decision_metrics & solve_allocation enables funding
+    override = {"ad_09": 22.0, "ad_11": 25.0}
+    metrics_with_override = compute_decision_metrics(req, raw, contribution_by_ad=override)
+    by_ad = {m["ad_variant_id"]: m for m in metrics_with_override}
+    # ad_09: 10 * (22 - 1) - 50 = 160; ad_11: 8 * (25 - 1) - 50 = 142
+    assert by_ad["ad_09"]["primary"]["status"] == "confirmed"
+    assert by_ad["ad_09"]["primary"]["value"] == 160.0
+    assert by_ad["ad_11"]["primary"]["value"] == 142.0
+
+    plan_with_override = solve_allocation(req, metrics, raw, contribution_by_ad=override)
+    assert plan_with_override["allocations"] == [
+        {"ad_variant_id": "ad_09", "scope": {"scope_id": "s1"}, "allocation_usd": 100}
+    ]
+    assert plan_with_override["unallocated_budget_usd"] == 0
+
+
+def test_full_budget_alternatives_allocate_at_most_one_even_with_extra_budget():
+    req = {
+        "case_id": "synth_mutually_exclusive",
+        "campaign_id": "campaign_01",
+        "question": (
+            "The reservations are full-budget alternatives. Use at most one and leave the budget "
+            "unallocated if neither offers positive net value. For each, project whole qualifying "
+            "outcomes by multiplying its reservation price by historical outcomes per historical "
+            "ad dollar and rounding down."
+        ),
+        "as_of": "2026-06-10",
+        "budget_usd": 300.0,
+        "objective": "net_value",
+        "success_event": "order",
+        "outcome_value_usd": None,
+        "incentive_cost_usd": 1.0,
+        "secondary_metric": "return_rate",
+        "secondary_operator": "<=",
+        "secondary_limit_pct": 10.0,
+    }
+    raw = {
+        "brief_text": "",
+        "scopes": [{"scope_id": "s1", "eligible": 1, "max_spend_usd": 300.0}],
+        "deliveries": [
+            {"delivery_id": "d1", "scope_id": "s1", "ad_id": "ad_01", "spend_usd": 100.0, "ad_source": "campaign", "delivery_date": "2026-06-01"},
+            {"delivery_id": "d2", "scope_id": "s1", "ad_id": "ad_02", "spend_usd": 100.0, "ad_source": "campaign", "delivery_date": "2026-06-01"},
+        ],
+        "outcomes_latest": {
+            ("d1", "order"): {"report_id": "o1", "delivery_id": "d1", "event": "order", "stage": "outcome", "count": 20, "reported_on": "2026-06-05", "settles_on": None},
+            ("d2", "order"): {"report_id": "o2", "delivery_id": "d2", "event": "order", "stage": "outcome", "count": 25, "reported_on": "2026-06-05", "settles_on": None},
+        },
+        "secondary_latest": {
+            ("d1", "return_rate"): {"report_id": "sec1", "delivery_id": "d1", "metric": "return_rate", "numerator": 1, "denominator": 20, "window_days": 7, "reported_on": "2026-06-05", "settles_on": None},
+            ("d2", "return_rate"): {"report_id": "sec2", "delivery_id": "d2", "metric": "return_rate", "numerator": 1, "denominator": 25, "window_days": 7, "reported_on": "2026-06-05", "settles_on": None},
+        },
+        "active_ad_limits": {
+            ("s1", "ad_01"): {
+                "limit_id": "l1", "scope_id": "s1", "ad_id": "ad_01", "max_spend_usd": 125.0,
+                "remaining_capacity": None, "effective_on": "2026-06-09", "reported_on": "2026-06-09",
+                "reason": "Signed account finance terms for this full $125 booking. Contribution is $12.00 per qualifying order.",
+            },
+            ("s1", "ad_02"): {
+                "limit_id": "l2", "scope_id": "s1", "ad_id": "ad_02", "max_spend_usd": 125.0,
+                "remaining_capacity": None, "effective_on": "2026-06-09", "reported_on": "2026-06-09",
+                "reason": "Signed account finance terms for this full $125 booking. Contribution is $8.00 per qualifying order.",
+            },
+        },
+        "ab_tests": [],
+    }
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+    # ad_01: floor(125 * 20 / 100) = 25; 25 * (12 - 1) - 125 = 150
+    # ad_02: floor(125 * 25 / 100) = 31; 31 * (8 - 1) - 125 = 92
+    assert by_ad["ad_01"]["primary"]["value"] == 150.0
+    assert by_ad["ad_02"]["primary"]["value"] == 92.0
+    plan = solve_allocation(req, metrics, raw)
+    assert len(plan["allocations"]) == 1
+    assert plan["allocations"][0]["ad_variant_id"] == "ad_01"
+    assert plan["allocations"][0]["allocation_usd"] == 125
+    assert plan["unallocated_budget_usd"] == 175

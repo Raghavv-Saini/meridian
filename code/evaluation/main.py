@@ -8,11 +8,13 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import sys
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 CODE_DIR = Path(__file__).resolve().parent.parent
 if str(CODE_DIR) not in sys.path:
@@ -34,6 +36,8 @@ from verifier import BUDGET_TOLERANCE, verify_case_plan  # noqa: E402
 logger = logging.getLogger(__name__)
 
 _VERDICT_RANK: dict[str, int] = {"PASS": 0, "WARN": 1, "FAIL": 2}
+SQL_METRIC_TOLERANCE: float = 0.011
+_SQL_EPS: float = 1e-9
 _SELECTIVE_CUE_RE = re.compile(
     r"\b(a/b|ab\s*test|test|tests|timestamp|video|image|creative|opening|scene|headline|copy|peer)\b",
     re.I,
@@ -69,6 +73,20 @@ class CaseAuditResult:
     llm_judged: bool = False
     llm_verdict: str | None = None
     llm_reason: str | None = None
+    sql_checked_pairs: int = 0
+    sql_status: str = "PASS"  # PASS | WARN | FAIL
+    sql_findings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SqlCrossCheckResult:
+    """Result of the independent direct-SQLite cross-check for funded pairs."""
+
+    checked_pairs: int = 0
+    status: str = "PASS"  # PASS | WARN | FAIL
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    pair_details: list[dict[str, Any]] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -159,6 +177,337 @@ def _probe_future_source_in_db(
                 if isinstance(val, str) and val > as_of:
                     return True, f"{table}.{dc}={val}"
     return False, None
+
+
+# --------------------------------------------------------------------------- independent direct SQL cross-check
+
+
+def _sql_opt_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    stripped = str(value).strip()
+    if not stripped:
+        return None
+    return float(stripped)
+
+
+def _sql_meets_limit(value: float, operator: str, limit: float) -> bool:
+    op = str(operator or "").strip()
+    if op == "<=":
+        return value <= limit + _SQL_EPS
+    if op == ">=":
+        return value >= limit - _SQL_EPS
+    if op == "<":
+        return value < limit - _SQL_EPS
+    if op == ">":
+        return value > limit + _SQL_EPS
+    raise ValueError(f"Unsupported secondary operator: {operator!r}")
+
+
+@contextmanager
+def _open_direct_sql_conns(dataset_dir: Path) -> Iterator[dict[str, sqlite3.Connection]]:
+    """Open read-only sqlite3 connections directly to delivery, outcome, and secondary DBs."""
+    db_files = {
+        "delivery": dataset_dir / "delivery_report.sqlite",
+        "outcome": dataset_dir / "outcome_reports.sqlite",
+        "secondary": dataset_dir / "secondary_reports.sqlite",
+    }
+    conns: dict[str, sqlite3.Connection] = {}
+    try:
+        for key, db_path in db_files.items():
+            if not db_path.exists():
+                raise FileNotFoundError(f"SQLite database not found for direct SQL check: {db_path}")
+            conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            conns[key] = conn
+        yield conns
+    finally:
+        for conn in conns.values():
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def independent_sql_crosscheck(
+    plan: CasePlan,
+    request: dict[str, Any],
+    dataset_dir: Path,
+    tolerance: float = SQL_METRIC_TOLERANCE,
+    sql_conns: dict[str, sqlite3.Connection] | None = None,
+) -> SqlCrossCheckResult:
+    """Independently cross-check every funded (ad_variant_id, scope_id) pair directly via sqlite3.
+
+    Queries dataset/delivery_report.sqlite, outcome_reports.sqlite, and secondary_reports.sqlite
+    directly with strict delivery_date <= as_of and latest reported_on <= as_of snapshots,
+    without calling code/accountant.py.
+    """
+    # Collect unique funded (ad_variant_id, scope_id) pairs preserving order.
+    funded_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for alloc in plan.allocations:
+        if float(alloc.allocation_usd) <= 0.0:
+            continue
+        key = (alloc.ad_variant_id, alloc.scope.scope_id)
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            funded_pairs.append(key)
+
+    if not funded_pairs:
+        return SqlCrossCheckResult(checked_pairs=0, status="PASS")
+
+    if sql_conns is None:
+        with _open_direct_sql_conns(Path(dataset_dir)) as conns:
+            return independent_sql_crosscheck(
+                plan=plan,
+                request=request,
+                dataset_dir=dataset_dir,
+                tolerance=tolerance,
+                sql_conns=conns,
+            )
+
+    as_of = str(request["as_of"]).strip()
+    objective = str(request["objective"]).strip()
+    success_event = str(request["success_event"]).strip()
+    sec_metric = str(request["secondary_metric"]).strip()
+    sec_operator = str(request["secondary_operator"]).strip()
+    sec_limit = float(request["secondary_limit_pct"])
+    outcome_val_usd = _sql_opt_float(request.get("outcome_value_usd"))
+    incentive_cost_usd = _sql_opt_float(request.get("incentive_cost_usd")) or 0.0
+
+    dm_by_pair = {
+        (dm.ad_variant_id, dm.scope.scope_id): dm for dm in plan.decision_metrics
+    }
+
+    del_conn = sql_conns["delivery"]
+    out_conn = sql_conns["outcome"]
+    sec_conn = sql_conns["secondary"]
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    pair_details: list[dict[str, Any]] = []
+
+    for ad_id, scope_id in funded_pairs:
+        pair_label = f"({ad_id}, {scope_id})"
+        deliveries = del_conn.execute(
+            """
+            SELECT delivery_id, spend_usd, delivery_date
+            FROM delivery_report
+            WHERE ad_id = ? AND scope_id = ? AND delivery_date <= ?
+            ORDER BY delivery_date ASC, delivery_id ASC
+            """,
+            (ad_id, scope_id, as_of),
+        ).fetchall()
+
+        if not deliveries:
+            warnings.append(
+                f"independent_sql_check: funded pair {pair_label} has no delivery rows in "
+                f"delivery_report.sqlite with delivery_date <= {as_of}"
+            )
+            pair_details.append(
+                {
+                    "ad_variant_id": ad_id,
+                    "scope_id": scope_id,
+                    "deliveries": 0,
+                    "status": "WARN",
+                }
+            )
+            continue
+
+        delivery_ids = [str(row["delivery_id"]) for row in deliveries]
+        placeholders = ",".join("?" for _ in delivery_ids)
+
+        # Latest outcome snapshot per delivery_id with reported_on <= as_of
+        outcome_rows = out_conn.execute(
+            f"""
+            WITH ranked AS (
+                SELECT delivery_id, report_id, count, reported_on, settles_on,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY delivery_id
+                           ORDER BY reported_on DESC, report_id DESC
+                       ) AS rn
+                FROM outcome_reports
+                WHERE delivery_id IN ({placeholders})
+                  AND event = ?
+                  AND reported_on <= ?
+            )
+            SELECT delivery_id, report_id, count, reported_on, settles_on
+            FROM ranked
+            WHERE rn = 1
+            """,
+            [*delivery_ids, success_event, as_of],
+        ).fetchall()
+        latest_outcomes = {str(r["delivery_id"]): r for r in outcome_rows}
+
+        # Latest secondary snapshot per delivery_id with reported_on <= as_of
+        sec_rows = sec_conn.execute(
+            f"""
+            WITH ranked AS (
+                SELECT delivery_id, report_id, numerator, denominator, window_days, reported_on, settles_on,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY delivery_id
+                           ORDER BY reported_on DESC, report_id DESC
+                       ) AS rn
+                FROM secondary_reports
+                WHERE delivery_id IN ({placeholders})
+                  AND metric = ?
+                  AND reported_on <= ?
+            )
+            SELECT delivery_id, report_id, numerator, denominator, window_days, reported_on, settles_on
+            FROM ranked
+            WHERE rn = 1
+            """,
+            [*delivery_ids, sec_metric, as_of],
+        ).fetchall()
+        latest_sec = {str(r["delivery_id"]): r for r in sec_rows}
+
+        # Recompute pooled spend_usd, qualifying_outcomes, and primary metric
+        settled_spend = 0.0
+        settled_outcomes = 0
+        o_settled = 0
+        o_pending = 0
+        o_missing = 0
+        total_spend = 0.0
+        for d in deliveries:
+            d_spend = float(d["spend_usd"])
+            total_spend += d_spend
+            o_row = latest_outcomes.get(str(d["delivery_id"]))
+            if o_row is None:
+                o_missing += 1
+            elif o_row["count"] is None:
+                o_pending += 1
+            else:
+                o_settled += 1
+                settled_spend += d_spend
+                settled_outcomes += int(o_row["count"])
+
+        sql_spend = settled_spend if o_settled > 0 else total_spend
+        sql_outcomes: int | None = settled_outcomes if o_settled > 0 else None
+        sql_primary: float | None = None
+
+        if o_settled == 0:
+            state = "pending" if o_pending > 0 else "missing"
+            warnings.append(
+                f"independent_sql_check: funded pair {pair_label} has {state} primary "
+                f"outcome evidence ({success_event}) in outcome_reports.sqlite at as_of={as_of}"
+            )
+        elif objective == "cost_per_outcome":
+            if settled_outcomes > 0:
+                sql_primary = settled_spend / float(settled_outcomes)
+            else:
+                warnings.append(
+                    f"independent_sql_check: funded pair {pair_label} has 0 settled qualifying_outcomes "
+                    f"for cost_per_outcome in outcome_reports.sqlite at as_of={as_of}"
+                )
+        elif objective == "max_confirmed_outcomes":
+            sql_primary = float(settled_outcomes)
+        elif objective == "net_value":
+            if outcome_val_usd is not None:
+                unit_value = outcome_val_usd - incentive_cost_usd
+                sql_primary = float(settled_outcomes) * unit_value - settled_spend
+            # If outcome_value_usd is absent in CSV (e.g., per-ad prose contribution),
+            # skip primary value comparison and still check spend, outcomes, and secondary.
+
+        # Recompute pooled secondary rate = sum(numerator) / sum(denominator) * 100
+        num_total = 0
+        den_total = 0
+        s_settled = 0
+        s_pending = 0
+        s_missing = 0
+        for d in deliveries:
+            s_row = latest_sec.get(str(d["delivery_id"]))
+            if s_row is None:
+                s_missing += 1
+            elif s_row["numerator"] is None:
+                s_pending += 1
+            else:
+                s_settled += 1
+                num_total += int(s_row["numerator"])
+                den_total += int(s_row["denominator"] or 0)
+
+        sql_sec_rate: float | None = None
+        sql_sec_meets: bool | None = None
+        if s_pending > 0:
+            errors.append(
+                f"independent_sql_check: funded pair {pair_label} has pending secondary evidence "
+                f"({sec_metric}) in secondary_reports.sqlite at as_of={as_of}"
+            )
+        elif s_settled == 0 or den_total == 0:
+            warnings.append(
+                f"independent_sql_check: funded pair {pair_label} has missing/unavailable secondary "
+                f"evidence ({sec_metric}) in secondary_reports.sqlite at as_of={as_of}"
+            )
+        else:
+            sql_sec_rate = (float(num_total) / float(den_total)) * 100.0
+            sql_sec_meets = _sql_meets_limit(sql_sec_rate, sec_operator, sec_limit)
+            if not sql_sec_meets:
+                errors.append(
+                    f"independent_sql_check: funded pair {pair_label} fails secondary limit in direct SQL "
+                    f"({sec_metric}={sql_sec_rate:.2f}% does not satisfy {sec_operator} {sec_limit}%)"
+                )
+
+        # Compare direct SQL recomputation against output row's decision_metrics_json
+        dm = dm_by_pair.get((ad_id, scope_id))
+        if dm is None:
+            warnings.append(
+                f"independent_sql_check: funded pair {pair_label} missing from decision_metrics_json"
+            )
+        else:
+            if dm.spend_usd is not None and abs(float(dm.spend_usd) - sql_spend) > tolerance:
+                warnings.append(
+                    f"independent_sql_check: {pair_label} spend_usd mismatch "
+                    f"(row={dm.spend_usd}, sql={sql_spend:.2f}, tol={tolerance})"
+                )
+            if (
+                sql_outcomes is not None
+                and dm.qualifying_outcomes is not None
+                and abs(float(dm.qualifying_outcomes) - float(sql_outcomes)) > tolerance
+            ):
+                warnings.append(
+                    f"independent_sql_check: {pair_label} qualifying_outcomes mismatch "
+                    f"(row={dm.qualifying_outcomes}, sql={sql_outcomes}, tol={tolerance})"
+                )
+            if sql_primary is not None:
+                if dm.primary.value is None or abs(float(dm.primary.value) - sql_primary) > tolerance:
+                    warnings.append(
+                        f"independent_sql_check: {pair_label} primary {objective} mismatch "
+                        f"(row={dm.primary.value}, sql={sql_primary:.2f}, tol={tolerance})"
+                    )
+            if sql_sec_rate is not None:
+                if dm.secondary.value is None or abs(float(dm.secondary.value) - sql_sec_rate) > tolerance:
+                    warnings.append(
+                        f"independent_sql_check: {pair_label} secondary {sec_metric} mismatch "
+                        f"(row={dm.secondary.value}, sql={sql_sec_rate:.2f}, tol={tolerance})"
+                    )
+                if dm.secondary.meets_limit is not None and sql_sec_meets is True and not dm.secondary.meets_limit:
+                    warnings.append(
+                        f"independent_sql_check: {pair_label} secondary meets_limit mismatch "
+                        f"(row={dm.secondary.meets_limit}, sql={sql_sec_meets})"
+                    )
+
+        pair_details.append(
+            {
+                "ad_variant_id": ad_id,
+                "scope_id": scope_id,
+                "deliveries": len(deliveries),
+                "sql_spend_usd": round(sql_spend, 2),
+                "sql_qualifying_outcomes": sql_outcomes,
+                "sql_primary": round(sql_primary, 4) if sql_primary is not None else None,
+                "sql_secondary_pct": round(sql_sec_rate, 4) if sql_sec_rate is not None else None,
+                "sql_secondary_meets_limit": sql_sec_meets,
+            }
+        )
+
+    status = "FAIL" if errors else ("WARN" if warnings else "PASS")
+    return SqlCrossCheckResult(
+        checked_pairs=len(funded_pairs),
+        status=status,
+        errors=errors,
+        warnings=warnings,
+        pair_details=pair_details,
+    )
 
 
 # --------------------------------------------------------------------------- CSV & trace loading
@@ -469,6 +818,7 @@ def _format_trace_steps(
     raw_evidence: dict[str, Any],
     plan: CasePlan | None,
     llm_judged: bool,
+    sql_check: SqlCrossCheckResult | None = None,
 ) -> str:
     parts: list[str] = []
     if trace is not None:
@@ -487,6 +837,8 @@ def _format_trace_steps(
     parts.append(f"replay={n_scopes}scopes/{n_dels}dels")
     if plan is not None:
         parts.append(f"funded={len(plan.allocations)}/unalloc=${plan.unallocated_budget_usd:.2f}")
+    if sql_check is not None and sql_check.checked_pairs > 0:
+        parts.append(f"sql_check={sql_check.status}({sql_check.checked_pairs}pairs)")
     if llm_judged:
         parts.append("judge=LLM")
     return "; ".join(parts)
@@ -504,6 +856,7 @@ def evaluate_case(
     client: Any | None = None,
     config: Config | None = None,
     judge_prompt: str | None = None,
+    sql_conns: dict[str, sqlite3.Connection] | None = None,
 ) -> CaseAuditResult:
     """Independently audit one scored request against raw SQLite evidence, output.csv, and trace."""
     case_id = request["case_id"]
@@ -594,6 +947,23 @@ def evaluate_case(
         warnings.append(warn)
         axis_grades[axis] = _worst_verdict(axis_grades[axis], "WARN")
 
+    # Independent direct SQL cross-check for every funded pair (bypasses code/accountant.py)
+    sql_check = independent_sql_crosscheck(
+        plan=plan,
+        request=request,
+        dataset_dir=store.dataset_dir,
+        tolerance=SQL_METRIC_TOLERANCE,
+        sql_conns=sql_conns,
+    )
+    for err in sql_check.errors:
+        hard_errors.append(err)
+        axis_grades["decision"] = _worst_verdict(axis_grades["decision"], "FAIL")
+        if "pending" in err.lower():
+            axis_grades["evidence"] = _worst_verdict(axis_grades["evidence"], "FAIL")
+    for warn in sql_check.warnings:
+        warnings.append(warn)
+        axis_grades["evidence"] = _worst_verdict(axis_grades["evidence"], "WARN")
+
     det_verdict = _worst_verdict(
         axis_grades["evidence"], axis_grades["reasoning"], axis_grades["decision"]
     )
@@ -665,12 +1035,15 @@ def evaluate_case(
         reasoning=axis_grades["reasoning"],
         decision=axis_grades["decision"],
         reason=" | ".join(reason_parts),
-        key_trace_steps=_format_trace_steps(trace, raw_evidence, plan, llm_judged),
+        key_trace_steps=_format_trace_steps(trace, raw_evidence, plan, llm_judged, sql_check=sql_check),
         hard_errors=hard_errors,
         warnings=warnings,
         llm_judged=llm_judged,
         llm_verdict=llm_verdict,
         llm_reason=llm_reason,
+        sql_checked_pairs=sql_check.checked_pairs,
+        sql_status=sql_check.status,
+        sql_findings=[*sql_check.errors, *sql_check.warnings],
     )
 
 
@@ -828,6 +1201,10 @@ def render_evaluation_md(
         "decision": defaultdict(int),
     }
     llm_count = 0
+    sql_total_pairs = 0
+    sql_cases_with_funded = 0
+    sql_status_counts: dict[str, int] = defaultdict(int)
+    sql_flagged_cases: list[CaseAuditResult] = []
     for r in results:
         counts[r.verdict] += 1
         axis_counts["evidence"][r.evidence] += 1
@@ -835,6 +1212,12 @@ def render_evaluation_md(
         axis_counts["decision"][r.decision] += 1
         if r.llm_judged:
             llm_count += 1
+        sql_total_pairs += r.sql_checked_pairs
+        if r.sql_checked_pairs > 0:
+            sql_cases_with_funded += 1
+            sql_status_counts[r.sql_status] += 1
+        if r.sql_findings:
+            sql_flagged_cases.append(r)
 
     def _pct(n: int) -> str:
         return f"{(100.0 * n / total):.1f}%" if total else "0.0%"
@@ -851,6 +1234,7 @@ def render_evaluation_md(
         f"| WARN | {counts['WARN']} ({_pct(counts['WARN'])}) |",
         f"| FAIL | {counts['FAIL']} ({_pct(counts['FAIL'])}) |",
         f"| LLM Judge Mode | `{metadata.get('eval_llm_mode', 'off')}` ({llm_count} cases judged) |",
+        f"| Independent SQL Cross-Check | {sql_total_pairs} funded pairs across {sql_cases_with_funded} cases ({sql_status_counts['PASS']} PASS, {sql_status_counts['WARN']} WARN, {sql_status_counts['FAIL']} FAIL) |",
         f"| Input Requests | `{metadata.get('input_csv', '')}` |",
         f"| Audited Output | `{metadata.get('output_csv', '')}` |",
         f"| CSV Contract Errors | {len(csv_errors)} |",
@@ -863,7 +1247,28 @@ def render_evaluation_md(
         f"| Reasoning | {axis_counts['reasoning']['PASS']} | {axis_counts['reasoning']['WARN']} | {axis_counts['reasoning']['FAIL']} |",
         f"| Decision | {axis_counts['decision']['PASS']} | {axis_counts['decision']['WARN']} | {axis_counts['decision']['FAIL']} |",
         "",
+        "### Independent Direct SQL Cross-Check Summary",
+        "",
+        "| Check Metric | Count |",
+        "| --- | ---: |",
+        f"| Funded Pairs Cross-Checked | {sql_total_pairs} |",
+        f"| Cases with Funded Pairs | {sql_cases_with_funded} |",
+        f"| SQL Cross-Check PASS | {sql_status_counts['PASS']} |",
+        f"| SQL Cross-Check WARN | {sql_status_counts['WARN']} |",
+        f"| SQL Cross-Check FAIL | {sql_status_counts['FAIL']} |",
+        f"| Cases with SQL Findings | {len(sql_flagged_cases)} |",
+        "",
     ]
+
+    if sql_flagged_cases:
+        lines.append("#### Independent SQL Cross-Check Findings")
+        lines.append("")
+        for r in sql_flagged_cases[:25]:
+            summary_msg = "; ".join(r.sql_findings[:3])
+            lines.append(f"- `{r.case_id}` (**{r.sql_status}**): {_escape_md_cell(summary_msg, max_len=300)}")
+        if len(sql_flagged_cases) > 25:
+            lines.append(f"- ... and {len(sql_flagged_cases) - 25} more cases with independent SQL findings.")
+        lines.append("")
 
     if csv_errors:
         lines.append("### CSV Contract Issues")
@@ -990,7 +1395,7 @@ def run_evaluation(
     judge_prompt = _load_judge_prompt() if str(eval_llm_mode).strip().lower() != "off" else None
 
     results: list[CaseAuditResult] = []
-    with EvidenceStore(dataset_dir=ds_dir) as store:
+    with EvidenceStore(dataset_dir=ds_dir) as store, _open_direct_sql_conns(ds_dir) as sql_conns:
         for req in requests:
             cid = req["case_id"]
             trace = load_trace(traces_path, cid)
@@ -1003,6 +1408,7 @@ def run_evaluation(
                 client=active_client,
                 config=cfg,
                 judge_prompt=judge_prompt,
+                sql_conns=sql_conns,
             )
             results.append(res)
 
@@ -1042,6 +1448,12 @@ def run_evaluation(
         "results": results,
         "usage": usage_agg,
         "usage_source": source_label,
+        "sql_crosscheck": {
+            "checked_pairs": sum(r.sql_checked_pairs for r in results),
+            "pass": sum(1 for r in results if r.sql_checked_pairs > 0 and r.sql_status == "PASS"),
+            "warn": sum(1 for r in results if r.sql_status == "WARN"),
+            "fail": sum(1 for r in results if r.sql_status == "FAIL"),
+        },
     }
 
 

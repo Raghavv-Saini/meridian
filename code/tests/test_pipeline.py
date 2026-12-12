@@ -18,7 +18,7 @@ if str(CODE_DIR) not in sys.path:
 from accountant import compute_decision_metrics, solve_allocation  # noqa: E402
 from agent import CampaignAgent  # noqa: E402
 from calibrate import run_full  # noqa: E402
-from config import REPO_ROOT, Config  # noqa: E402
+from config import MODEL_PRICING_USD_PER_1M, REPO_ROOT, Config, estimate_cost_usd  # noqa: E402
 from db_loader import EvidenceStore  # noqa: E402
 from llm_client import GeminiClient  # noqa: E402
 from main import main as cli_main  # noqa: E402
@@ -376,7 +376,8 @@ def test_verifier_warning_escalates_to_strong_model(tmp_path: Path) -> None:
     req = dict(_load_sample_request("case_02"))
     req["question"] = "Each test arm costs $25. Can we run a 2-arm test?"
 
-    # Attempt 1 passes hard invariants but omits estimated_cost_usd/fits_budget -> warning
+    # Attempt 1 passes hard invariants but omits estimated_cost_usd/fits_budget -> warning only.
+    # Warnings must stay in trace.verification.warnings and MUST NOT trigger repair escalation.
     warn_payload = _valid_plan_dict_for_request(
         store,
         req,
@@ -391,42 +392,22 @@ def test_verifier_warning_escalates_to_strong_model(tmp_path: Path) -> None:
             }
         ],
     )
-    # Attempt 2 includes feasibility fields -> warning cleared
-    clean_payload = _valid_plan_dict_for_request(
-        store,
-        req,
-        comparisons=[
-            {
-                "status": "proposed",
-                "comparison_id": None,
-                "arms": ["control", "variant"],
-                "varied": ["headline"],
-                "held_fixed": ["audience", "offer"],
-                "decision_rule": "Switch if CPA improves.",
-                "estimated_cost_usd": 50.0,
-                "available_for_test_usd": 17.0,
-                "fits_budget": False,
-            }
-        ],
-    )
 
     fake_sdk = FakeGenAIClient([
         _make_fake_response(json.dumps(warn_payload)),
-        _make_fake_response(json.dumps(clean_payload)),
     ])
     client = GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None)
     agent = CampaignAgent(cfg, store, client, StubMediaInspector())
 
     plan, trace = agent.solve_case(req)
 
-    assert len(fake_sdk.models.calls) == 2
+    assert len(fake_sdk.models.calls) == 1
     assert fake_sdk.models.calls[0]["model"] == cfg.fast_model
-    assert fake_sdk.models.calls[1]["model"] == cfg.strong_model
-    assert trace.escalated is True
-    assert trace.attempts == 2
+    assert trace.escalated is False
+    assert trace.attempts == 1
     assert trace.verification.passed is True
-    assert trace.verification.warnings == []
-    assert plan.comparisons[0].fits_budget is False
+    assert len(trace.verification.warnings) > 0
+    assert plan.comparisons[0].status == "proposed"
     store.close()
 
 
@@ -687,6 +668,8 @@ def test_cli_parses_flags_and_invokes_run_pipeline(tmp_path: Path, monkeypatch: 
         "--case-ids", "case_01,case_02",
         "--fresh",
         "--prewarm-media",
+        "--offline",
+        "--from-checkpoints",
     ])
     assert rc == 0
     assert captured["input_path"] == SAMPLE_CSV
@@ -695,6 +678,8 @@ def test_cli_parses_flags_and_invokes_run_pipeline(tmp_path: Path, monkeypatch: 
     assert captured["case_ids"] == ["case_01", "case_02"]
     assert captured["fresh"] is True
     assert captured["prewarm_media"] is True
+    assert captured["offline"] is True
+    assert captured["from_checkpoints"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -792,7 +777,18 @@ def test_calibrate_full_mode_returns_nonzero_on_mismatch(tmp_path: Path) -> None
     req = _load_sample_request("case_02")
     wrong_payload = _valid_plan_dict_for_request(store, req, exclude_scopes=["scope_40"])
 
-    fake_sdk = FakeGenAIClient([_make_fake_response(json.dumps(wrong_payload))])
+    fake_sdk = FakeGenAIClient([
+        _make_fake_response(
+            text="",
+            function_calls=[
+                {
+                    "name": "solve_allocation_tool",
+                    "args": {"exclude_scopes": ["scope_40"]},
+                }
+            ],
+        ),
+        _make_fake_response(json.dumps(wrong_payload)),
+    ])
     client = GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None)
 
     rc = run_full(
@@ -805,3 +801,248 @@ def test_calibrate_full_mode_returns_nonzero_on_mismatch(tmp_path: Path) -> None
     )
     assert rc == 1
     store.close()
+
+
+# ---------------------------------------------------------------------------
+# Meridian review fixes: P0 #1, P0 #2, P0 #3, P1 #5, P2 #7
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_unhandled_exception_falls_back_and_writes_output_csv(tmp_path: Path) -> None:
+    cfg = _test_config(tmp_path, max_concurrency=1)
+    store = EvidenceStore(DATASET_DIR)
+    reqs = EvidenceStore.load_requests(SAMPLE_CSV)[:2]
+    out_csv = tmp_path / "output.csv"
+
+    class ExplodingOnFirstAgent:
+        def __init__(self, inner: CampaignAgent) -> None:
+            self._inner = inner
+
+        def solve_case(self, req: dict[str, Any]) -> tuple[CasePlan, AgentTrace]:
+            if req["case_id"] == reqs[0]["case_id"]:
+                raise RuntimeError("503 quota exhausted")
+            return self._inner.solve_case(req)
+
+    fake_sdk = FakeGenAIClient([
+        _make_fake_response(json.dumps(_valid_plan_dict_for_request(store, reqs[1]))),
+    ])
+    client = GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None)
+    inner_agent = CampaignAgent(cfg, store, client, StubMediaInspector())
+    agent = ExplodingOnFirstAgent(inner_agent)
+
+    summary = run_pipeline(
+        config=cfg,
+        input_path=SAMPLE_CSV,
+        output_path=out_csv,
+        limit=2,
+        client=client,
+        store=store,
+        media_inspector=StubMediaInspector(),
+        agent=agent,  # type: ignore[arg-type]
+    )
+
+    assert out_csv.exists()
+    assert summary["total"] == 2
+    assert summary["processed"] == 2
+    assert summary["failed_verification"] == 1
+
+    # Checkpoint for failed case is tagged source='fallback'
+    cp1 = json.loads((cfg.checkpoint_dir / f"{reqs[0]['case_id']}.json").read_text(encoding="utf-8"))
+    assert cp1["source"] == "fallback"
+    cp2 = json.loads((cfg.checkpoint_dir / f"{reqs[1]['case_id']}.json").read_text(encoding="utf-8"))
+    assert cp2["source"] == "llm"
+
+    # Trace records the exception string in verification.hard_errors
+    trace1 = json.loads((cfg.trace_dir / f"{reqs[0]['case_id']}.json").read_text(encoding="utf-8"))
+    assert trace1["verification"]["passed"] is False
+    assert any("503 quota exhausted" in e for e in trace1["verification"]["hard_errors"])
+
+    # output.csv contains both rows in exact order
+    with out_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["case_id"] for r in rows] == [reqs[0]["case_id"], reqs[1]["case_id"]]
+    store.close()
+
+
+def test_p0_2_from_checkpoints_fills_missing_without_llm(tmp_path: Path) -> None:
+    cfg = _test_config(tmp_path, gemini_api_key="")
+    store = EvidenceStore(DATASET_DIR)
+    reqs = EvidenceStore.load_requests(SAMPLE_CSV)[:3]
+    out_csv = tmp_path / "salvaged.csv"
+
+    # Seed only case_01 checkpoint with a distinctive rationale
+    custom_plan_dict = _valid_plan_dict_for_request(
+        store, reqs[0], rationale="Custom checkpointed rationale for case_01."
+    )
+    custom_plan = CasePlan(case_id=reqs[0]["case_id"], **custom_plan_dict)
+    cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.checkpoint_dir / f"{reqs[0]['case_id']}.json").write_text(
+        json.dumps(
+            {
+                "case_id": reqs[0]["case_id"],
+                "source": "llm",
+                "plan": custom_plan.model_dump(mode="json", exclude_none=False),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = run_pipeline(
+        config=cfg,
+        input_path=SAMPLE_CSV,
+        output_path=out_csv,
+        limit=3,
+        from_checkpoints=True,
+        store=store,
+    )
+
+    assert out_csv.exists()
+    assert summary["total"] == 3
+    assert summary["resumed"] == 1
+    assert summary["fallback_filled"] == 2
+    with out_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["case_id"] for r in rows] == [r["case_id"] for r in reqs]
+    assert rows[0]["rationale"] == "Custom checkpointed rationale for case_01."
+    assert rows[1]["rationale"].strip() != ""
+    assert rows[2]["rationale"].strip() != ""
+    store.close()
+
+
+def test_p0_3_offline_mode_zero_llm_calls_and_live_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify LLM_DISABLED=1 env var maps to Config.llm_disabled
+    monkeypatch.setenv("LLM_DISABLED", "1")
+    env_cfg = Config.from_env(env_file=tmp_path / "nonexistent.env")
+    assert env_cfg.llm_disabled is True
+
+    # Pass 1: offline run with NO API key and 0 LLM calls
+    offline_cfg = _test_config(tmp_path, gemini_api_key="", llm_disabled=False)
+    store = EvidenceStore(DATASET_DIR)
+    reqs = EvidenceStore.load_requests(SAMPLE_CSV)[:3]
+    out_csv = tmp_path / "output.csv"
+
+    summary_offline = run_pipeline(
+        config=offline_cfg,
+        input_path=SAMPLE_CSV,
+        output_path=out_csv,
+        limit=2,
+        offline=True,
+        store=store,
+    )
+    assert summary_offline["processed"] == 2
+    assert summary_offline["resumed"] == 0
+    assert out_csv.exists()
+
+    for cid in (reqs[0]["case_id"], reqs[1]["case_id"]):
+        cp = json.loads((offline_cfg.checkpoint_dir / f"{cid}.json").read_text(encoding="utf-8"))
+        assert cp["source"] == "offline"
+        tr = json.loads((offline_cfg.trace_dir / f"{cid}.json").read_text(encoding="utf-8"))
+        assert tr["attempts"] == 0
+        assert tr["usage_records"] == []
+
+    # Pass 2: live run upgrades offline checkpoints automatically and solves case_03
+    def _dynamic_reply(*, model: str, contents: Any, config: Any = None) -> SimpleNamespace:
+        text = _prompt_text(contents)
+        for r in reqs:
+            if f'"case_id": "{r["case_id"]}"' in text:
+                return _make_fake_response(json.dumps(_valid_plan_dict_for_request(store, r)))
+        raise AssertionError("Could not identify case_id in prompt")
+
+    live_cfg = _test_config(tmp_path, llm_disabled=False)
+    fake_live = FakeGenAIClient([_dynamic_reply, _dynamic_reply, _dynamic_reply])
+    live_client = GeminiClient(live_cfg, client=fake_live, sleep_fn=lambda _: None)
+    summary_live = run_pipeline(
+        config=live_cfg,
+        input_path=SAMPLE_CSV,
+        output_path=out_csv,
+        limit=3,
+        client=live_client,
+        store=store,
+        media_inspector=StubMediaInspector(),
+    )
+    assert summary_live["resumed"] == 0
+    assert summary_live["processed"] == 3
+    assert len(fake_live.models.calls) == 3
+    for r in reqs:
+        cp = json.loads((live_cfg.checkpoint_dir / f"{r['case_id']}.json").read_text(encoding="utf-8"))
+        assert cp["source"] == "llm"
+
+    # Pass 3: subsequent live run skips all 3 completed source='llm' checkpoints
+    fake_skip = FakeGenAIClient([])
+    skip_client = GeminiClient(live_cfg, client=fake_skip, sleep_fn=lambda _: None)
+    summary_skip = run_pipeline(
+        config=live_cfg,
+        input_path=SAMPLE_CSV,
+        output_path=out_csv,
+        limit=3,
+        client=skip_client,
+        store=store,
+        media_inspector=StubMediaInspector(),
+    )
+    assert summary_skip["resumed"] == 3
+    assert summary_skip["processed"] == 0
+    assert len(fake_skip.models.calls) == 0
+    store.close()
+
+
+def test_p1_5_baseline_allocation_restored_without_tool_override(tmp_path: Path) -> None:
+    cfg = _test_config(tmp_path)
+    store = EvidenceStore(DATASET_DIR)
+    req = _load_sample_request("case_01")
+
+    # Model silently drops scope_110 without calling solve_allocation_tool with overrides,
+    # while providing custom creative_recommendations, comparisons, evidence_refs, and rationale.
+    drifted_payload = _valid_plan_dict_for_request(
+        store,
+        req,
+        exclude_scopes=["scope_110"],
+        rationale="Custom model rationale preserved after baseline restore.",
+    )
+    drifted_payload["evidence_refs"] = [
+        {"source_id": "case_01", "detail": "Custom preserved evidence ref."}
+    ]
+
+    fake_sdk = FakeGenAIClient([
+        # Even a solve_allocation_tool call with empty/None overrides must NOT permit silent drift
+        _make_fake_response(
+            text="",
+            function_calls=[
+                {
+                    "name": "solve_allocation_tool",
+                    "args": {
+                        "exclude_scopes": [],
+                        "exclude_ads": None,
+                        "extra_scope_caps": {},
+                        "extra_ad_caps": None,
+                    },
+                }
+            ],
+        ),
+        _make_fake_response(json.dumps(drifted_payload)),
+    ])
+    client = GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None)
+    agent = CampaignAgent(cfg, store, client, StubMediaInspector())
+
+    plan, trace = agent.solve_case(req)
+
+    # Baseline allocations and unallocated budget restored (scope_110=$55, scope_29=$110, unallocated=$15)
+    assert {(a.ad_variant_id, a.scope.scope_id): a.allocation_usd for a in plan.allocations} == {
+        ("ad_12", "scope_110"): 55.0,
+        ("ad_13", "scope_29"): 110.0,
+    }
+    assert plan.unallocated_budget_usd == 15.0
+    # Model's creative_recommendations, comparisons, evidence_refs, rationale preserved
+    assert len(plan.creative_recommendations) == 1
+    assert plan.creative_recommendations[0].ad_variant_id == "ad_13"
+    assert len(plan.comparisons) == 2
+    assert plan.evidence_refs[0].detail == "Custom preserved evidence ref."
+    assert plan.rationale == "Custom model rationale preserved after baseline restore."
+    assert trace.verification.passed is True
+    store.close()
+
+
+def test_p2_7_gemini_38_flash_pricing() -> None:
+    assert MODEL_PRICING_USD_PER_1M["gemini-3.8-flash"] == (0.75, 3.75)
+    assert estimate_cost_usd("gemini-3.8-flash", 1_000_000, 1_000_000) == 4.5

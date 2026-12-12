@@ -95,7 +95,9 @@ def _fundable_problem(request: dict[str, Any], m: dict[str, Any]) -> str | None:
     """Reason an ad/scope pair must never be funded, or None when it is fundable."""
     primary = m.get("primary") or {}
     secondary = m.get("secondary") or {}
-    if primary.get("status") != "confirmed":
+    allow_projected = request.get("objective") == "net_value" and bool(m.get("full_budget_alternative"))
+    valid_primary_statuses = ("confirmed", "projected") if allow_projected else ("confirmed",)
+    if primary.get("status") not in valid_primary_statuses:
         return f"primary status is {primary.get('status')!r}"
     if secondary.get("status") != "confirmed":
         return f"secondary status is {secondary.get('status')!r}"

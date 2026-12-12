@@ -19,7 +19,7 @@ MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-3.5-flash": (0.30, 2.50),
     "gemini-3.6-flash": (0.30, 2.50),
     "gemini-3.7-flash": (0.35, 2.50),
-    "gemini-3.8-flash": (0.50, 3.00),
+    "gemini-3.8-flash": (0.75, 3.75),
     "gemini-4-carbon": (1.25, 10.00),
     "gemini-4-neon": (2.00, 12.00),
     "gemini-2.5-flash": (0.30, 2.50),
@@ -64,6 +64,7 @@ class Config:
     enable_stage1_extractor: bool = False  # V1 hook
     escalation_mode: EscalationMode = "auto"  # V5 hook
     eval_llm_mode: EvalLlmMode = "selective"  # V6 hook
+    llm_disabled: bool = False  # Deterministic offline mode (0 LLM calls)
 
     # Reliability & rate-limit tuning
     max_repair_retries: int = 2
@@ -105,6 +106,7 @@ class Config:
             enable_stage1_extractor=_env_bool("ENABLE_STAGE1_EXTRACTOR", False),
             escalation_mode=escalation,  # type: ignore[arg-type]
             eval_llm_mode=eval_mode,  # type: ignore[arg-type]
+            llm_disabled=_env_bool("LLM_DISABLED", False),
             max_repair_retries=int(os.getenv("MAX_REPAIR_RETRIES", "2")),
             max_api_retries=int(os.getenv("MAX_API_RETRIES", "5")),
             max_concurrency=int(os.getenv("MAX_CONCURRENCY", "2")),

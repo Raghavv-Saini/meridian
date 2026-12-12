@@ -35,8 +35,6 @@ def should_escalate(
     if verification is not None:
         if verification.hard_errors:
             return True, f"verifier hard error: {verification.hard_errors[0]}"
-        if verification.warnings:
-            return True, f"verifier prose smell-test: {verification.warnings[0]}"
         return False, "verification clean"
 
     pooling = _has_multi_delivery_pooling(raw_evidence)

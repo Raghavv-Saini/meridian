@@ -26,8 +26,116 @@ _NUMBER_WORDS: dict[str, int] = {
 
 _EPS = 1e-9
 
+_EFFECTIVE_DATE_RE = re.compile(
+    r"\b(?:published\s+and\s+)?effective\s+(?:on|from)\s+(\d{4}-\d{2}-\d{2})\b",
+    re.I,
+)
+_QUESTION_CONTRIB_PAIR_RE = re.compile(
+    r"\$([0-9]+(?:\.[0-9]+)?)\s*(?:per\s+qualifying\s+(?:unit|order|outcome|conversion)\s+)?for\s+(ad_\d+)\b",
+    re.I,
+)
+_QUESTION_CONTRIB_REV_RE = re.compile(
+    r"\b(ad_\d+)\b[^$.\n]{0,40}?\$([0-9]+(?:\.[0-9]+)?)",
+    re.I,
+)
+_LIMIT_CONTRIB_RE = re.compile(
+    r"\bcontribution\s+(?:is\s+)?\$([0-9]+(?:\.[0-9]+)?)\b",
+    re.I,
+)
+_FULL_BUDGET_ALT_RE = re.compile(r"\bfull[\s-]budget\s+alternatives\b", re.I)
+_PROJECT_OUTCOMES_RE = re.compile(r"\bproject\s+whole\s+qualifying\s+outcomes\b", re.I)
+_RESERVATION_PRICE_RE = re.compile(r"\breservation\s+price\b", re.I)
+
 
 # --------------------------------------------------------------------------- helpers
+
+
+def _is_full_budget_projected_request(request: dict[str, Any]) -> bool:
+    """Return True when a net_value request asks for mutually exclusive full-budget projections."""
+    if request.get("objective") != "net_value":
+        return False
+    question = request.get("question") or ""
+    return bool(
+        _FULL_BUDGET_ALT_RE.search(question)
+        or (_PROJECT_OUTCOMES_RE.search(question) and _RESERVATION_PRICE_RE.search(question))
+    )
+
+
+def parse_question_contributions(question: str, as_of: str | None = None) -> dict[str, float]:
+    """Extract per-ad contribution amounts from question prose, enforcing effective_on <= as_of."""
+    if not question:
+        return {}
+    out: dict[str, float] = {}
+    for sentence in re.split(r"(?<=[.!?])\s+|\n", question):
+        if "contribution" not in sentence.lower():
+            continue
+        eff_match = _EFFECTIVE_DATE_RE.search(sentence)
+        if eff_match and as_of and eff_match.group(1) > as_of:
+            continue
+        pairs = _QUESTION_CONTRIB_PAIR_RE.findall(sentence)
+        if pairs:
+            for amount_str, ad_id in pairs:
+                out[ad_id] = float(amount_str)
+            continue
+        for ad_id, amount_str in _QUESTION_CONTRIB_REV_RE.findall(sentence):
+            out[ad_id] = float(amount_str)
+    return out
+
+
+def parse_ad_limit_contributions(
+    raw_evidence: dict[str, Any], as_of: str | None = None
+) -> dict[tuple[str, str], float]:
+    """Extract per-(scope_id, ad_id) contribution amounts from active_ad_limits.reason."""
+    out: dict[tuple[str, str], float] = {}
+    for key, row in (raw_evidence.get("active_ad_limits") or {}).items():
+        if as_of:
+            eff = row.get("effective_on") or ""
+            rep = row.get("reported_on") or ""
+            if (eff and eff > as_of) or (rep and rep > as_of):
+                continue
+        match = _LIMIT_CONTRIB_RE.search(str(row.get("reason") or ""))
+        if not match:
+            continue
+        if isinstance(key, tuple) and len(key) == 2:
+            scope_id, ad_id = str(key[0]), str(key[1])
+        else:
+            scope_id, ad_id = str(row.get("scope_id") or ""), str(row.get("ad_id") or "")
+        out[(scope_id, ad_id)] = float(match.group(1))
+    return out
+
+
+def _resolve_contribution(
+    request: dict[str, Any],
+    ad_id: str,
+    scope_id: str,
+    contribution_by_ad: dict[str, float] | None,
+    question_contribs: dict[str, float],
+    limit_contribs: dict[tuple[str, str], float],
+) -> float | None:
+    """Resolve per-outcome contribution USD for (ad_id, scope_id), or None when unavailable."""
+    if contribution_by_ad:
+        for key in (f"{ad_id}|{scope_id}", ad_id):
+            if key in contribution_by_ad and contribution_by_ad[key] is not None:
+                return float(contribution_by_ad[key])
+    csv_val = request.get("outcome_value_usd")
+    if csv_val not in (None, ""):
+        return float(csv_val)
+    if (scope_id, ad_id) in limit_contribs:
+        return limit_contribs[(scope_id, ad_id)]
+    if ad_id in question_contribs:
+        return question_contribs[ad_id]
+    return None
+
+
+def _resolve_reservation_price(
+    request: dict[str, Any], limit_row: dict[str, Any] | None
+) -> float:
+    """Return the reservation price for a full-budget alternative placement."""
+    if limit_row is not None and limit_row.get("max_spend_usd") is not None:
+        max_spend = float(limit_row["max_spend_usd"])
+        if max_spend > 0:
+            return max_spend
+    return float(request.get("budget_usd") or 0.0)
 
 
 def _round2(value: float | None) -> float | None:
@@ -119,6 +227,9 @@ def pool_deliveries(
     raw_evidence: dict[str, Any],
     deliveries: list[dict[str, Any]],
     required_window: int | None = None,
+    *,
+    contribution_usd: float | None = None,
+    reservation_price_usd: float | None = None,
 ) -> dict[str, Any]:
     """Pool raw counts across deliveries and evaluate primary + secondary metrics."""
     outcomes_latest = raw_evidence.get("outcomes_latest", {})
@@ -153,7 +264,18 @@ def pool_deliveries(
         settled_outcomes += int(row["count"])
 
     total_spend = sum(float(d["spend_usd"]) for d in deliveries)
-    if n_settled == 0:
+    effective_contrib: float | None = None
+    if objective == "net_value":
+        if contribution_usd is not None:
+            effective_contrib = float(contribution_usd)
+        elif request.get("outcome_value_usd") not in (None, ""):
+            effective_contrib = float(request["outcome_value_usd"])
+
+    projected_outcomes: int | None = None
+    if objective == "net_value" and effective_contrib is None:
+        primary_status = "unavailable"
+        primary_value = None
+    elif n_settled == 0:
         primary_status = "pending" if n_pending else "unavailable"
         primary_value = None
     else:
@@ -163,10 +285,20 @@ def pool_deliveries(
             if primary_value is None:
                 primary_status = "unavailable"
         elif objective == "net_value":
-            unit_value = float(request.get("outcome_value_usd") or 0.0) - float(
-                request.get("incentive_cost_usd") or 0.0
-            )
-            primary_value = settled_outcomes * unit_value - settled_spend
+            incentive = float(request.get("incentive_cost_usd") or 0.0)
+            unit_value = effective_contrib - incentive  # type: ignore[operator]
+            if reservation_price_usd is not None:
+                if settled_spend <= 0 or reservation_price_usd <= 0:
+                    primary_status = "unavailable"
+                    primary_value = None
+                else:
+                    projected_outcomes = math.floor(
+                        reservation_price_usd * settled_outcomes / settled_spend + 1e-12
+                    )
+                    primary_value = projected_outcomes * unit_value - reservation_price_usd
+                    primary_status = "projected"
+            else:
+                primary_value = settled_outcomes * unit_value - settled_spend
         elif objective == "max_confirmed_outcomes":
             primary_value = float(settled_outcomes)
         else:
@@ -227,7 +359,7 @@ def pool_deliveries(
         secondary["numerator"] = num_total
         secondary["denominator"] = den_total
 
-    return {
+    out = {
         "delivery_ids": delivery_ids,
         "spend_usd": _round2(settled_spend if n_settled else total_spend),
         "total_spend_usd": _round2(total_spend),
@@ -245,45 +377,86 @@ def pool_deliveries(
         "pending_settles_on": sorted(set(pending_settles)),
         "evidence_ids": evidence_ids,
     }
+    if projected_outcomes is not None:
+        out["projected_outcomes"] = projected_outcomes
+    if reservation_price_usd is not None:
+        out["reservation_price_usd"] = _round2(reservation_price_usd)
+    if effective_contrib is not None:
+        out["contribution_per_outcome_usd"] = effective_contrib
+    return out
 
 
 # --------------------------------------------------------------------------- public API
 
 
-def compute_decision_metrics(request: dict[str, Any], raw_evidence: dict[str, Any]) -> list[dict]:
+def compute_decision_metrics(
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    contribution_by_ad: dict[str, float] | None = None,
+) -> list[dict]:
     """Pool every campaign (ad_id, scope_id) pair in eligible scopes into decision metrics."""
     eligible = _eligible_scope_map(raw_evidence)
     groups = _group_deliveries(raw_evidence.get("deliveries", []), set(eligible))
     req_window = required_window_days(request, raw_evidence)
     limits = raw_evidence.get("active_ad_limits", {})
+    as_of = request.get("as_of")
+    is_net_value = request.get("objective") == "net_value"
+    question_contribs = (
+        parse_question_contributions(request.get("question") or "", as_of) if is_net_value else {}
+    )
+    limit_contribs = parse_ad_limit_contributions(raw_evidence, as_of) if is_net_value else {}
+    is_projected_alt = _is_full_budget_projected_request(request)
 
     metrics: list[dict] = []
     for (ad_id, scope_id), dels in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-        pooled = pool_deliveries(request, raw_evidence, dels, req_window)
+        limit_row = limits.get((scope_id, ad_id))
+        contrib = (
+            _resolve_contribution(
+                request, ad_id, scope_id, contribution_by_ad, question_contribs, limit_contribs
+            )
+            if is_net_value
+            else None
+        )
+        res_price = _resolve_reservation_price(request, limit_row) if is_projected_alt else None
+        pooled = pool_deliveries(
+            request,
+            raw_evidence,
+            dels,
+            req_window,
+            contribution_usd=contrib,
+            reservation_price_usd=res_price,
+        )
         status = pooled["primary"]["status"]
         meets = pooled["secondary"]["meets_limit"]
-        limit_row = limits.get((scope_id, ad_id))
         if limit_row is not None:
             pooled["evidence_ids"].append(limit_row["limit_id"])
-        metrics.append(
-            {
-                "ad_variant_id": ad_id,
-                "scope": {"scope_id": scope_id},
-                "primary": pooled["primary"],
-                "secondary": pooled["secondary"],
-                "spend_usd": pooled["spend_usd"],
-                "total_spend_usd": pooled["total_spend_usd"],
-                "qualifying_outcomes": pooled["qualifying_outcomes"],
-                "status": status,
-                "meets_limit": meets,
-                "delivery_ids": pooled["delivery_ids"],
-                "evidence_ids": [scope_id, *pooled["evidence_ids"]],
-                "primary_raw": pooled["primary_raw"],
-                "secondary_raw": pooled["secondary_raw"],
-                "secondary_windows": pooled["secondary_windows"],
-                "pending_settles_on": pooled["pending_settles_on"],
-            }
-        )
+        item: dict[str, Any] = {
+            "ad_variant_id": ad_id,
+            "scope": {"scope_id": scope_id},
+            "primary": pooled["primary"],
+            "secondary": pooled["secondary"],
+            "spend_usd": pooled["spend_usd"],
+            "total_spend_usd": pooled["total_spend_usd"],
+            "qualifying_outcomes": pooled["qualifying_outcomes"],
+            "status": status,
+            "meets_limit": meets,
+            "delivery_ids": pooled["delivery_ids"],
+            "evidence_ids": [scope_id, *pooled["evidence_ids"]],
+            "primary_raw": pooled["primary_raw"],
+            "secondary_raw": pooled["secondary_raw"],
+            "secondary_windows": pooled["secondary_windows"],
+            "pending_settles_on": pooled["pending_settles_on"],
+        }
+        if is_net_value and pooled["primary"]["value"] is not None:
+            item["net_value"] = pooled["primary"]["value"]
+        if is_projected_alt:
+            item["full_budget_alternative"] = True
+            item["reservation_price_usd"] = pooled.get("reservation_price_usd")
+            if "projected_outcomes" in pooled:
+                item["projected_outcomes"] = pooled["projected_outcomes"]
+        if "contribution_per_outcome_usd" in pooled:
+            item["contribution_per_outcome_usd"] = pooled["contribution_per_outcome_usd"]
+        metrics.append(item)
     return metrics
 
 
@@ -301,13 +474,19 @@ def is_fundable(request: dict[str, Any], metric: dict[str, Any]) -> tuple[bool, 
     """Return (fundable, reason) for one pooled metric."""
     primary = metric["primary"]
     secondary = metric["secondary"]
-    if primary["status"] != "confirmed" or primary["value"] is None:
+    objective = request["objective"]
+    allow_projected = objective == "net_value" and (
+        bool(metric.get("full_budget_alternative")) or _is_full_budget_projected_request(request)
+    )
+    valid_statuses = ("confirmed", "projected") if allow_projected else ("confirmed",)
+    if primary["status"] not in valid_statuses or primary["value"] is None:
         return False, f"primary {primary['status']}"
+    if primary["status"] == "projected" and not metric.get("qualifying_outcomes"):
+        return False, "historical outcomes unconfirmed"
     if secondary["status"] != "confirmed" or secondary["meets_limit"] is None:
         return False, f"secondary {secondary['status']}"
     if secondary["meets_limit"] is False:
         return False, "secondary fails limit"
-    objective = request["objective"]
     raw = metric.get("primary_raw", primary["value"])
     if objective == "net_value" and (raw is None or raw <= 0):
         return False, "net_value <= 0"
@@ -325,12 +504,68 @@ def _rank_key(request: dict[str, Any], metric: dict[str, Any]) -> tuple:
     if objective == "cost_per_outcome":
         return (raw, ad, scope)
     if objective == "net_value":
+        if metric.get("full_budget_alternative") or _is_full_budget_projected_request(request):
+            return (-raw, ad, scope)
         # Each new dollar earns the observed net contribution per dollar (case_12).
         per_dollar = raw / spend if spend else float("inf")
         return (-per_dollar, -raw, ad, scope)
     # max_confirmed_outcomes: confirmed outcomes per dollar, then raw volume
     per_dollar = outcomes / spend if spend else float("inf")
     return (-per_dollar, -outcomes, ad, scope)
+
+
+def _apply_contribution_override_to_metrics(
+    request: dict[str, Any],
+    metrics: list[dict],
+    contribution_by_ad: dict[str, float],
+) -> list[dict]:
+    """Recompute net_value primary metrics in-memory when deliveries are not present."""
+    if request.get("objective") != "net_value":
+        return metrics
+    incentive = float(request.get("incentive_cost_usd") or 0.0)
+    is_projected_alt = _is_full_budget_projected_request(request)
+    updated: list[dict] = []
+    for metric in metrics:
+        ad_id = metric["ad_variant_id"]
+        scope_id = metric["scope"]["scope_id"]
+        contrib = None
+        for key in (f"{ad_id}|{scope_id}", ad_id):
+            if key in contribution_by_ad and contribution_by_ad[key] is not None:
+                contrib = float(contribution_by_ad[key])
+                break
+        if contrib is None:
+            updated.append(metric)
+            continue
+        copy = {**metric, "primary": dict(metric["primary"])}
+        spend = metric.get("spend_usd")
+        outcomes = metric.get("qualifying_outcomes")
+        if outcomes is None or spend is None:
+            updated.append(copy)
+            continue
+        unit_value = contrib - incentive
+        if metric.get("full_budget_alternative") or is_projected_alt:
+            res_price = float(metric.get("reservation_price_usd") or request.get("budget_usd") or 0.0)
+            if float(spend) > 0 and res_price > 0:
+                proj_out = math.floor(res_price * int(outcomes) / float(spend) + 1e-12)
+                raw_val = proj_out * unit_value - res_price
+                copy["projected_outcomes"] = proj_out
+                copy["reservation_price_usd"] = _round2(res_price)
+                copy["primary"]["status"] = "projected"
+                copy["primary"]["value"] = _round2(raw_val)
+                copy["primary_raw"] = raw_val
+                copy["status"] = "projected"
+                copy["net_value"] = _round2(raw_val)
+                copy["full_budget_alternative"] = True
+        else:
+            raw_val = int(outcomes) * unit_value - float(spend)
+            copy["primary"]["status"] = "confirmed"
+            copy["primary"]["value"] = _round2(raw_val)
+            copy["primary_raw"] = raw_val
+            copy["status"] = "confirmed"
+            copy["net_value"] = _round2(raw_val)
+        copy["contribution_per_outcome_usd"] = contrib
+        updated.append(copy)
+    return updated
 
 
 def solve_allocation(
@@ -341,6 +576,7 @@ def solve_allocation(
     exclude_ads: list[str] | None = None,
     extra_scope_caps: dict[str, float] | None = None,
     extra_ad_caps: dict[str, float] | None = None,
+    contribution_by_ad: dict[str, float] | None = None,
 ) -> dict:
     """Greedy capped allocation of ``budget_usd`` across fundable (ad, scope) pairs.
 
@@ -348,7 +584,17 @@ def solve_allocation(
     the pooled cost per outcome, and ``extra_ad_caps`` (keyed by ad_id or
     "ad_id|scope_id"). Caps per scope (shared by every ad in it):
     case_scopes.max_spend_usd and ``extra_scope_caps``. Total is capped by budget.
+    For mutually exclusive full-budget projected alternative requests, allocates at
+    most one winning full-budget placement.
     """
+    if contribution_by_ad is not None:
+        if raw_evidence.get("deliveries"):
+            metrics = compute_decision_metrics(
+                request, raw_evidence, contribution_by_ad=contribution_by_ad
+            )
+        else:
+            metrics = _apply_contribution_override_to_metrics(request, metrics, contribution_by_ad)
+
     exclude_scopes_set = set(exclude_scopes or [])
     exclude_ads_set = set(exclude_ads or [])
     extra_scope_caps = extra_scope_caps or {}
@@ -357,6 +603,9 @@ def solve_allocation(
     eligible = _eligible_scope_map(raw_evidence)
     limits = raw_evidence.get("active_ad_limits", {})
     cap_notes: list[dict[str, Any]] = []
+    is_full_budget_alt = _is_full_budget_projected_request(request) or any(
+        bool(m.get("full_budget_alternative")) for m in metrics
+    )
 
     scope_remaining: dict[str, float] = {}
     for scope_id, scope in eligible.items():
@@ -411,6 +660,37 @@ def solve_allocation(
         ad_id = metric["ad_variant_id"]
         scope_id = metric["scope"]["scope_id"]
         room_scope = scope_remaining.get(scope_id, 0.0)
+        if is_full_budget_alt:
+            res_price = metric.get("reservation_price_usd")
+            if res_price is None:
+                res_price = _resolve_reservation_price(request, limits.get((scope_id, ad_id)))
+            res_price = float(res_price)
+            available = min(pair_cap, room_scope, remaining_budget)
+            if res_price <= _EPS or available + _EPS < res_price:
+                cap_notes.append(
+                    {
+                        "ad_variant_id": ad_id,
+                        "scope_id": scope_id,
+                        "note": "insufficient room for full-budget reservation",
+                    }
+                )
+                continue
+            amount = math.floor(res_price * 100 + _EPS) / 100.0
+            allocations.append(
+                {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id}, "allocation_usd": _num(amount)}
+            )
+            cap_notes.append(
+                {
+                    "ad_variant_id": ad_id,
+                    "scope_id": scope_id,
+                    "allocation_usd": _num(amount),
+                    "binding": "full-budget alternative",
+                }
+            )
+            scope_remaining[scope_id] = room_scope - amount
+            remaining_budget -= amount
+            break
+
         amount = min(pair_cap, room_scope, remaining_budget)
         if amount == pair_cap:
             why = binding
@@ -449,22 +729,46 @@ def _cost_per_unit(metric: dict[str, Any]) -> float | None:
     return float(spend) / float(outcomes)
 
 
-def evaluate_ab_tests(request: dict[str, Any], raw_evidence: dict[str, Any]) -> list[dict]:
+def evaluate_ab_tests(
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    contribution_by_ad: dict[str, float] | None = None,
+) -> list[dict]:
     """Pool each completed comparison arm and check whether the change was isolated."""
     req_window = required_window_days(request, raw_evidence)
     deliveries = {d["delivery_id"]: d for d in raw_evidence.get("deliveries", [])}
+    as_of = request.get("as_of")
+    is_net_value = request.get("objective") == "net_value"
+    question_contribs = (
+        parse_question_contributions(request.get("question") or "", as_of) if is_net_value else {}
+    )
+    limit_contribs = parse_ad_limit_contributions(raw_evidence, as_of) if is_net_value else {}
     results: list[dict] = []
     for comp in raw_evidence.get("ab_tests", []):
         arms_out: list[dict[str, Any]] = []
         for arm in comp["arms"]:
             dels = [deliveries[did] for did in arm["delivery_ids"] if did in deliveries]
-            pooled = pool_deliveries(request, raw_evidence, dels, req_window)
+            ad_ids = sorted({d["ad_id"] for d in dels})
+            scope_ids = sorted({d["scope_id"] for d in dels})
+            contrib = None
+            if is_net_value and len(ad_ids) == 1 and len(scope_ids) == 1:
+                contrib = _resolve_contribution(
+                    request,
+                    ad_ids[0],
+                    scope_ids[0],
+                    contribution_by_ad,
+                    question_contribs,
+                    limit_contribs,
+                )
+            pooled = pool_deliveries(
+                request, raw_evidence, dels, req_window, contribution_usd=contrib
+            )
             arms_out.append(
                 {
                     "arm_id": arm["arm_id"],
                     "delivery_ids": arm["delivery_ids"],
-                    "ad_ids": sorted({d["ad_id"] for d in dels}),
-                    "scope_ids": sorted({d["scope_id"] for d in dels}),
+                    "ad_ids": ad_ids,
+                    "scope_ids": scope_ids,
                     "spend_usd": pooled["spend_usd"],
                     "qualifying_outcomes": pooled["qualifying_outcomes"],
                     "primary": pooled["primary"],

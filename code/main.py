@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,12 +28,20 @@ CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from agent import CampaignAgent  # noqa: E402
+from accountant import compute_decision_metrics, evaluate_ab_tests, solve_allocation  # noqa: E402
+from agent import CampaignAgent, _build_fallback_plan  # noqa: E402
 from config import Config  # noqa: E402
 from db_loader import EvidenceStore  # noqa: E402
 from llm_client import GeminiClient  # noqa: E402
 from media_inspector import MediaInspector  # noqa: E402
-from schemas import OUTPUT_CSV_COLUMNS, AgentTrace, CasePlan, UsageRecord  # noqa: E402
+from schemas import (  # noqa: E402
+    OUTPUT_CSV_COLUMNS,
+    AgentTrace,
+    CasePlan,
+    UsageRecord,
+    VerificationResult,
+)
+from verifier import verify_case_plan  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -61,31 +70,90 @@ def _trace_path(trace_dir: Path, case_id: str) -> Path:
     return trace_dir / f"{case_id}.json"
 
 
-def _load_checkpoint(checkpoint_dir: Path, case_id: str) -> CasePlan | None:
+def _load_checkpoint_with_source(checkpoint_dir: Path, case_id: str) -> tuple[CasePlan, str] | None:
     cp_path = _checkpoint_path(checkpoint_dir, case_id)
     if not cp_path.exists():
         return None
     try:
         raw = json.loads(cp_path.read_text(encoding="utf-8"))
-        plan_payload = raw.get("plan") if isinstance(raw, dict) and "plan" in raw else raw
+        if isinstance(raw, dict) and "plan" in raw:
+            plan_payload = raw["plan"]
+            source = str(raw.get("source") or "llm")
+        else:
+            plan_payload = raw
+            source = "llm"
         plan = CasePlan.model_validate(plan_payload)
         if plan.case_id != case_id:
             return None
-        return plan
+        return plan, source
     except Exception as exc:  # noqa: BLE001
         logger.warning("Ignoring corrupt checkpoint %s: %s", cp_path, exc)
         return None
 
 
-def _save_checkpoint(checkpoint_dir: Path, plan: CasePlan) -> None:
+def _load_checkpoint(checkpoint_dir: Path, case_id: str) -> CasePlan | None:
+    loaded = _load_checkpoint_with_source(checkpoint_dir, case_id)
+    return loaded[0] if loaded is not None else None
+
+
+def _save_checkpoint(checkpoint_dir: Path, plan: CasePlan, source: str = "llm") -> None:
     payload = {
         "case_id": plan.case_id,
+        "source": source,
         "plan": plan.model_dump(mode="json", exclude_none=False),
     }
     _atomic_write_text(
         _checkpoint_path(checkpoint_dir, plan.case_id),
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
     )
+
+
+def _build_deterministic_fallback(
+    req: dict[str, Any],
+    store: EvidenceStore,
+    *,
+    model_used: str = "deterministic-fallback",
+    hard_error: str | None = None,
+) -> tuple[CasePlan, AgentTrace]:
+    """Construct a deterministic fallback CasePlan + AgentTrace without calling any LLM."""
+    case_id = req["case_id"]
+    raw_evidence = store.get_case_raw_evidence(req)
+    visible_source_ids = EvidenceStore.collect_visible_source_ids(req, raw_evidence)
+    retrieved_source_ids = sorted(visible_source_ids)
+    metrics = compute_decision_metrics(req, raw_evidence)
+    ab_tests = evaluate_ab_tests(req, raw_evidence)
+    baseline_allocation = solve_allocation(req, metrics, raw_evidence)
+    plan = _build_fallback_plan(
+        request=req,
+        raw_evidence=raw_evidence,
+        metrics=metrics,
+        ab_tests=ab_tests,
+        allocation_result=baseline_allocation,
+        visible_source_ids=visible_source_ids,
+    )
+    verification = verify_case_plan(plan, req, raw_evidence, metrics, [])
+    if hard_error:
+        verification = VerificationResult(
+            passed=False,
+            hard_errors=list(verification.hard_errors) + [hard_error],
+            warnings=list(verification.warnings),
+        )
+    trace = AgentTrace(
+        case_id=case_id,
+        campaign_id=req["campaign_id"],
+        as_of=req["as_of"],
+        model_used=model_used,
+        escalated=False,
+        escalation_reason=hard_error,
+        attempts=0,
+        retrieved_source_ids=retrieved_source_ids,
+        tool_calls=[],
+        baseline_allocation=baseline_allocation,
+        verification=verification,
+        usage_records=[],
+        final_plan=plan,
+    )
+    return plan, trace
 
 
 def _save_trace(trace_dir: Path, trace: AgentTrace) -> None:
@@ -158,6 +226,8 @@ def run_pipeline(
     case_ids: list[str] | None = None,
     fresh: bool = False,
     prewarm_media: bool = False,
+    offline: bool = False,
+    from_checkpoints: bool = False,
     client: Any | None = None,
     store: EvidenceStore | None = None,
     media_inspector: Any | None = None,
@@ -165,6 +235,10 @@ def run_pipeline(
 ) -> dict[str, Any]:
     """Execute the full campaign planning pipeline with checkpoint resume and trace/usage logging."""
     cfg = config or Config.from_env()
+    if offline and not cfg.llm_disabled:
+        cfg = replace(cfg, llm_disabled=True)
+    is_offline = bool(cfg.llm_disabled)
+
     in_path = Path(input_path) if input_path is not None else (cfg.dataset_dir / "marketing_requests.csv")
     out_path = Path(output_path) if output_path is not None else cfg.output_csv_path
 
@@ -175,17 +249,6 @@ def run_pipeline(
 
     owned_store = store is None
     active_store = store if store is not None else EvidenceStore(cfg.dataset_dir)
-    active_client = client if client is not None else GeminiClient(cfg)
-    active_inspector = (
-        media_inspector
-        if media_inspector is not None
-        else MediaInspector(client=active_client, cache_path=cfg.cache_dir / "media_atlas.json")
-    )
-    active_agent = (
-        agent
-        if agent is not None
-        else CampaignAgent(cfg, active_store, active_client, active_inspector)
-    )
 
     try:
         requests = active_store.load_requests(in_path)
@@ -198,6 +261,50 @@ def run_pipeline(
         ordered_case_ids = [r["case_id"] for r in requests]
         target_set = set(ordered_case_ids)
 
+        if from_checkpoints:
+            plans: dict[str, CasePlan] = {}
+            resumed = 0
+            fallback_filled = 0
+            for req in requests:
+                cid = req["case_id"]
+                loaded = _load_checkpoint_with_source(cfg.checkpoint_dir, cid)
+                if loaded is not None:
+                    plans[cid] = loaded[0]
+                    resumed += 1
+                else:
+                    plan, _trace = _build_deterministic_fallback(
+                        req, active_store, model_used="deterministic-fallback"
+                    )
+                    plans[cid] = plan
+                    fallback_filled += 1
+            _write_output_csv(out_path, ordered_case_ids, plans)
+            return {
+                "total": len(target_set),
+                "processed": fallback_filled,
+                "resumed": resumed,
+                "fallback_filled": fallback_filled,
+                "escalated": 0,
+                "failed_verification": 0,
+                "output_path": str(out_path),
+                "prewarm": None,
+            }
+
+        active_client = client if client is not None else (None if is_offline else GeminiClient(cfg))
+        active_inspector = (
+            media_inspector
+            if media_inspector is not None
+            else (
+                None
+                if is_offline
+                else MediaInspector(client=active_client, cache_path=cfg.cache_dir / "media_atlas.json")
+            )
+        )
+        active_agent = (
+            agent
+            if agent is not None
+            else CampaignAgent(cfg, active_store, active_client, active_inspector)
+        )
+
         if fresh:
             for cid in ordered_case_ids:
                 cp = _checkpoint_path(cfg.checkpoint_dir, cid)
@@ -208,7 +315,7 @@ def run_pipeline(
                 usage_path.unlink()
 
         prewarm_stats: dict[str, Any] | None = None
-        if prewarm_media:
+        if prewarm_media and not is_offline and active_inspector is not None:
             before_prewarm = (
                 {id(u) for u in active_client.get_usage_records()}
                 if hasattr(active_client, "get_usage_records")
@@ -224,18 +331,22 @@ def run_pipeline(
                 ]
                 _append_usage_records(usage_path, prewarm_usage, usage_lock)
 
-        plans: dict[str, CasePlan] = {}
+        plans = {}
         pending_requests: list[dict[str, Any]] = []
         resumed = 0
 
         for req in requests:
             cid = req["case_id"]
             if not fresh:
-                cached_plan = _load_checkpoint(cfg.checkpoint_dir, cid)
-                if cached_plan is not None:
-                    plans[cid] = cached_plan
-                    resumed += 1
-                    continue
+                loaded = _load_checkpoint_with_source(cfg.checkpoint_dir, cid)
+                if loaded is not None:
+                    cached_plan, cp_source = loaded
+                    if (is_offline and cp_source in ("llm", "offline")) or (
+                        not is_offline and cp_source == "llm"
+                    ):
+                        plans[cid] = cached_plan
+                        resumed += 1
+                        continue
             pending_requests.append(req)
 
         processed = 0
@@ -245,8 +356,24 @@ def run_pipeline(
         total_cases = len(requests)
 
         def _process_one(req: dict[str, Any]) -> tuple[CasePlan, AgentTrace]:
-            plan, trace = active_agent.solve_case(req)
-            _save_checkpoint(cfg.checkpoint_dir, plan)
+            source = "offline" if is_offline else "llm"
+            try:
+                plan, trace = active_agent.solve_case(req)
+            except Exception as exc:  # noqa: BLE001
+                err_str = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "Unhandled exception solving %s; using deterministic fallback: %s",
+                    req["case_id"],
+                    err_str,
+                )
+                plan, trace = _build_deterministic_fallback(
+                    req,
+                    active_store,
+                    model_used="deterministic-fallback",
+                    hard_error=err_str,
+                )
+                source = "fallback"
+            _save_checkpoint(cfg.checkpoint_dir, plan, source=source)
             _save_trace(cfg.trace_dir, trace)
             _append_usage_records(usage_path, trace.usage_records, usage_lock)
             return plan, trace
@@ -360,6 +487,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prewarm the multimodal media cache for all assets before solving cases.",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run deterministically with 0 LLM calls (no GEMINI_API_KEY needed) and tag checkpoints source='offline'.",
+    )
+    parser.add_argument(
+        "--from-checkpoints",
+        action="store_true",
+        help="Assemble output.csv from available checkpoints, filling missing cases with deterministic fallback without calling the LLM.",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -387,6 +524,8 @@ def main(argv: list[str] | None = None) -> int:
         case_ids=case_ids,
         fresh=args.fresh,
         prewarm_media=args.prewarm_media,
+        offline=args.offline,
+        from_checkpoints=args.from_checkpoints,
     )
     print(
         f"Completed {summary['total']} cases "

@@ -564,6 +564,61 @@ def _verification_rank(v: VerificationResult) -> tuple[int, int, int]:
     return (0 if v.passed else 1, len(v.hard_errors), len(v.warnings))
 
 
+_ALLOCATION_OVERRIDE_KEYS: tuple[str, ...] = (
+    "exclude_scopes",
+    "exclude_ads",
+    "extra_scope_caps",
+    "extra_ad_caps",
+)
+
+
+def _has_allocation_override_tool_call(tool_calls: list[dict[str, Any]]) -> bool:
+    """Return True if any solve_allocation_tool call passed a non-empty override."""
+    for call in tool_calls:
+        if call.get("name") != "solve_allocation_tool":
+            continue
+        args = call.get("args") or {}
+        if any(bool(args.get(key)) for key in _ALLOCATION_OVERRIDE_KEYS):
+            return True
+    return False
+
+
+def _allocations_signature(
+    allocs: list[AllocationItem] | list[dict[str, Any]],
+) -> list[tuple[str, str, float]]:
+    sig: list[tuple[str, str, float]] = []
+    for a in allocs:
+        if isinstance(a, AllocationItem):
+            sig.append((a.ad_variant_id, a.scope.scope_id, round(float(a.allocation_usd), 2)))
+        else:
+            scope = a.get("scope") or {}
+            scope_id = scope.get("scope_id") if isinstance(scope, dict) else str(scope)
+            sig.append((str(a["ad_variant_id"]), str(scope_id), round(float(a["allocation_usd"]), 2)))
+    return sorted(sig)
+
+
+def _restore_baseline_allocations(
+    plan: CasePlan,
+    baseline_allocation: dict[str, Any],
+    budget_usd: float,
+) -> CasePlan:
+    baseline_items = [
+        AllocationItem(
+            ad_variant_id=a["ad_variant_id"],
+            scope=ScopeRef(scope_id=a["scope"]["scope_id"]),
+            allocation_usd=float(a["allocation_usd"]),
+        )
+        for a in baseline_allocation.get("allocations", [])
+    ]
+    baseline_unallocated = float(baseline_allocation.get("unallocated_budget_usd", budget_usd))
+    return plan.model_copy(
+        update={
+            "allocations": baseline_items,
+            "unallocated_budget_usd": baseline_unallocated,
+        }
+    )
+
+
 # ---------------------------------------------------------------------------
 # CampaignAgent
 # ---------------------------------------------------------------------------
@@ -576,7 +631,7 @@ class CampaignAgent:
         self,
         config: Config,
         store: EvidenceStore,
-        client: Any,
+        client: Any | None = None,
         media_inspector: Any | None = None,
         system_prompt_path: Path | None = None,
     ) -> None:
@@ -584,7 +639,9 @@ class CampaignAgent:
         self.store = store
         self.client = client
         self.media_inspector = (
-            media_inspector if media_inspector is not None else MediaInspector(client=client)
+            media_inspector
+            if media_inspector is not None
+            else (MediaInspector(client=client) if client is not None else None)
         )
         self.system_prompt_path = system_prompt_path or DEFAULT_SYSTEM_PROMPT_PATH
         self._system_prompt = self._load_system_prompt()
@@ -636,6 +693,37 @@ class CampaignAgent:
 
         metrics = compute_decision_metrics(request, raw_evidence)
         ab_tests = evaluate_ab_tests(request, raw_evidence)
+
+        # Deterministic offline mode (LLM_DISABLED=1 / --offline): 0 LLM calls, no API key needed
+        if self.config.llm_disabled:
+            baseline_allocation = solve_allocation(request, metrics, raw_evidence)
+            final_plan = _build_fallback_plan(
+                request=request,
+                raw_evidence=raw_evidence,
+                metrics=metrics,
+                ab_tests=ab_tests,
+                allocation_result=baseline_allocation,
+                visible_source_ids=visible_source_ids,
+            )
+            final_verification = verify_case_plan(
+                final_plan, request, raw_evidence, metrics, []
+            )
+            trace = AgentTrace(
+                case_id=case_id,
+                campaign_id=request["campaign_id"],
+                as_of=request["as_of"],
+                model_used="deterministic-offline",
+                escalated=False,
+                escalation_reason=None,
+                attempts=0,
+                retrieved_source_ids=retrieved_source_ids,
+                tool_calls=[],
+                baseline_allocation=baseline_allocation,
+                verification=final_verification,
+                usage_records=[],
+                final_plan=final_plan,
+            )
+            return final_plan, trace
 
         # 2. Optional V1 Stage-1 prose constraint extractor
         prose_constraints: dict[str, Any] = {}
@@ -719,6 +807,20 @@ class CampaignAgent:
             )
 
             if parsed_plan is not None:
+                # Guard against silent baseline drift when no solve_allocation_tool override was used
+                if (
+                    _allocations_signature(parsed_plan.allocations)
+                    != _allocations_signature(baseline_allocation.get("allocations", []))
+                    and not _has_allocation_override_tool_call(toolset.tool_calls)
+                ):
+                    logger.info(
+                        "%s: restoring baseline allocations (model drifted without solve_allocation_tool override)",
+                        case_id,
+                    )
+                    parsed_plan = _restore_baseline_allocations(
+                        parsed_plan, baseline_allocation, float(request.get("budget_usd") or 0.0)
+                    )
+
                 verification = verify_case_plan(
                     parsed_plan, request, raw_evidence, metrics, toolset.tool_calls
                 )
@@ -734,8 +836,7 @@ class CampaignAgent:
                     warnings=[],
                 )
 
-            has_issues = bool(verification.hard_errors) or bool(verification.warnings)
-            if not has_issues:
+            if not verification.hard_errors:
                 break
 
             if repairs_done >= max_repairs:
