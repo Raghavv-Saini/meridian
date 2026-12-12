@@ -15,7 +15,13 @@ _ID_KEYS = ("report_id", "limit_id", "comparison_id", "segment_report_id", "deli
 _DATE_KEYS = ("reported_on", "effective_on", "delivery_date")
 
 _PRICE_RE = re.compile(r"\$\s?\d")
-_TEST_WORD_RE = re.compile(r"\b(test|tests|arm|arms|a/b|setup|price|priced|pricing|fee|costs?)\b", re.I)
+_TEST_PRICE_CONTEXT_RE = re.compile(
+    r"\b(per[\s-]arm|each\s+arm|both\s+arms|two[\s-]arm|a/b|split\s+test|"
+    r"setup\s+fee|readout\s+setup|media\s+floor|experiment|"
+    r"test\s+(?:budget|costs?|pric\w*|fees?|slot|minimum|arm)|"
+    r"priced?\s+at\s+\$|costs?\s+\$\s?\d+\s+(?:per|for\s+each|to\s+run))\b",
+    re.I,
+)
 _TIMESTAMP_RE = re.compile(r"timestamp|\b\d{1,2}:\d{2}\b|\bat\s+\d+\s*s\b|\bsecond\s+\d+\b|\bseconds?\b", re.I)
 
 
@@ -221,8 +227,8 @@ def verify_case_plan(
     # 4. Prose smell-tests (warnings) -----------------------------------------------------------
     question = request.get("question") or ""
     limit_reasons = " ".join(str(r.get("reason") or "") for r in limits.values())
-    if (_PRICE_RE.search(question) and _TEST_WORD_RE.search(question)) or (
-        _PRICE_RE.search(limit_reasons) and re.search(r"\b(test|setup|arm)\b", limit_reasons, re.I)
+    if (_PRICE_RE.search(question) and _TEST_PRICE_CONTEXT_RE.search(question)) or (
+        _PRICE_RE.search(limit_reasons) and _TEST_PRICE_CONTEXT_RE.search(limit_reasons)
         and any(c.status == "proposed" for c in plan.comparisons)
     ):
         has_cost = any(

@@ -349,16 +349,27 @@ def _parse_plan_from_text(
     else:
         unallocated = round(budget - sum(float(a.allocation_usd) for a in allocations), 2)
 
-    # Decision metrics
+    # Decision metrics: deterministic Accountant metrics are authoritative; if the model omits
+    # decision_metrics (preferred), use all fallback metrics. If the model returns a partial list,
+    # preserve exact Accountant metrics for any missing eligible pairs while keeping model values
+    # on pairs it explicitly returned (so verifier catches intentional mismatches).
     has_dm, raw_dm = _get_field(data, "decision_metrics", "decision_metrics_json")
     if has_dm:
         dm_list = _decode_list_field(raw_dm)
         if dm_list is None:
             return None, "Field 'decision_metrics' could not be decoded as a JSON array."
         try:
-            decision_metrics = [DecisionMetricItem(**_normalize_scope(item)) for item in dm_list]
+            parsed_dms = [DecisionMetricItem(**_normalize_scope(item)) for item in dm_list]
         except (ValidationError, TypeError, AttributeError) as exc:
             return None, f"Invalid decision_metrics entry: {exc}"
+        if not parsed_dms:
+            decision_metrics = list(fallback_plan.decision_metrics)
+        else:
+            seen_pairs = {(d.ad_variant_id, d.scope.scope_id) for d in parsed_dms}
+            decision_metrics = list(parsed_dms)
+            for fb_dm in fallback_plan.decision_metrics:
+                if (fb_dm.ad_variant_id, fb_dm.scope.scope_id) not in seen_pairs:
+                    decision_metrics.append(fb_dm)
     else:
         decision_metrics = list(fallback_plan.decision_metrics)
 
@@ -497,14 +508,19 @@ def _build_dossier_prompt(
 
     return (
         "Analyze the verified as_of Evidence Dossier below and produce the final campaign plan.\n"
-        "Call the provided tools whenever the request prose adds exclusions/caps, asks about test "
-        "cost/timing feasibility, needs arithmetic/break-even calculations, asks about video/image "
-        "creative details, or needs peer ad benchmarks.\n"
+        "EFFICIENCY RULES:\n"
+        "- `baseline_allocation` was ALREADY computed deterministically from all eligible scopes, "
+        "spend caps, ad limits, and guardrails. DO NOT call `solve_allocation_tool` unless the "
+        "request prose adds a NEW exclusion or extra cap not already reflected in `baseline_allocation`.\n"
+        "- DO NOT call `inspect_creative_tool` unless the request explicitly asks about a creative, "
+        "video, timestamp, opening shot, image, copy, language, or creative edit/brief.\n"
+        "- OMIT `decision_metrics` from your JSON response (our deterministic Accountant automatically "
+        "populates all exact verified `decision_metrics`) UNLESS you must include a `projected` forecast.\n"
+        "- Only call `calc_test_feasibility_tool`, `math_scratchpad_tool`, or `get_peer_ads_tool` when "
+        "the request explicitly calls for test feasibility, word-problem arithmetic, or peer benchmarks.\n\n"
         "Return ONLY a single valid JSON object (no markdown commentary outside the JSON) with keys:\n"
         '  "allocations": [{"ad_variant_id": "...", "scope": {"scope_id": "..."}, "allocation_usd": 0}],\n'
         '  "unallocated_budget_usd": 0,\n'
-        '  "decision_metrics": [{"ad_variant_id": "...", "scope": {"scope_id": "..."}, "spend_usd": 0, '
-        '"qualifying_outcomes": 0, "primary": {...}, "secondary": {...}}],\n'
         '  "creative_recommendations": [...],\n'
         '  "comparisons": [...],\n'
         '  "evidence_refs": [{"source_id": "...", "detail": "..."}],\n'

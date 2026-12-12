@@ -15,6 +15,13 @@ CODE_DIR = Path(__file__).resolve().parent
 # Approximate USD per 1M tokens (input, output) for Google AI Studio Gemini models.
 # Used by usage_report.md; unknown models fall back to default flash pricing with a note.
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.5-flash": (0.30, 2.50),
+    "gemini-3.6-flash": (0.30, 2.50),
+    "gemini-3.7-flash": (0.35, 2.50),
+    "gemini-3.8-flash": (0.50, 3.00),
+    "gemini-4-carbon": (1.25, 10.00),
+    "gemini-4-neon": (2.00, 12.00),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-pro": (1.25, 10.00),
@@ -47,11 +54,11 @@ class Config:
 
     gemini_api_key: str = ""
     # Per-stage model configuration (V5)
-    fast_model: str = "gemini-2.5-flash"
-    strong_model: str = "gemini-2.5-pro"
-    media_model: str = "gemini-2.5-flash"
-    eval_model: str = "gemini-2.5-flash"
-    extractor_model: str = "gemini-2.5-flash"
+    fast_model: str = "gemini-3.5-flash-lite"
+    strong_model: str = "gemini-3.5-flash"
+    media_model: str = "gemini-3.5-flash"
+    eval_model: str = "gemini-3.5-flash-lite"
+    extractor_model: str = "gemini-3.5-flash-lite"
 
     # Feature flags for modular variations (V1-V6)
     enable_stage1_extractor: bool = False  # V1 hook
@@ -90,11 +97,11 @@ class Config:
 
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", "")).strip(),
-            fast_model=os.getenv("FAST_MODEL", "gemini-2.5-flash").strip(),
-            strong_model=os.getenv("STRONG_MODEL", "gemini-2.5-pro").strip(),
-            media_model=os.getenv("MEDIA_MODEL", "gemini-2.5-flash").strip(),
-            eval_model=os.getenv("EVAL_MODEL", "gemini-2.5-flash").strip(),
-            extractor_model=os.getenv("EXTRACTOR_MODEL", "gemini-2.5-flash").strip(),
+            fast_model=os.getenv("FAST_MODEL", "gemini-3.5-flash-lite").strip(),
+            strong_model=os.getenv("STRONG_MODEL", "gemini-3.5-flash").strip(),
+            media_model=os.getenv("MEDIA_MODEL", "gemini-3.5-flash").strip(),
+            eval_model=os.getenv("EVAL_MODEL", "gemini-3.5-flash-lite").strip(),
+            extractor_model=os.getenv("EXTRACTOR_MODEL", "gemini-3.5-flash-lite").strip(),
             enable_stage1_extractor=_env_bool("ENABLE_STAGE1_EXTRACTOR", False),
             escalation_mode=escalation,  # type: ignore[arg-type]
             eval_llm_mode=eval_mode,  # type: ignore[arg-type]
