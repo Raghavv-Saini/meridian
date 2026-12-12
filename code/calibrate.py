@@ -2,11 +2,15 @@
 
 Usage:
     python code/calibrate.py --mode accountant [--case case_01 ...] [--verbose]
-    python code/calibrate.py --mode full        # stub until the Strategist pipeline lands (Task 9)
+    python code/calibrate.py --mode full       [--case case_01 ...] [--verbose]
 
 ``--mode accountant`` costs $0: it runs the deterministic Accountant on every
 sample request and diffs allocations, unallocated budget, and decision metrics
 against ``dataset/sample_output.csv``.
+
+``--mode full`` runs the end-to-end ``CampaignAgent`` pipeline on the sample
+requests and diffs allocations, unallocated budget, decision metrics, verifier
+status, escalations, and token/cost usage against ``dataset/sample_output.csv``.
 """
 
 from __future__ import annotations
@@ -142,13 +146,122 @@ def run_accountant(case_filter: list[str] | None, verbose: bool) -> int:
     return 0 if totals["all"] == n else 1
 
 
-def run_full(_case_filter: list[str] | None, _verbose: bool) -> int:
-    print(
-        "--mode full is a stub: end-to-end Strategist scoring against sample_output.csv "
-        "is implemented in Task 9 once code/agent.py exists. Use --mode accountant for "
-        "the $0 deterministic calibration."
+def run_full(
+    case_filter: list[str] | None,
+    verbose: bool,
+    *,
+    config: Any | None = None,
+    client: Any | None = None,
+    store: EvidenceStore | None = None,
+    media_inspector: Any | None = None,
+) -> int:
+    """Run the full CampaignAgent end-to-end on the 37 sample cases and diff against sample_output.csv."""
+    from agent import CampaignAgent
+    from config import Config
+    from llm_client import GeminiClient
+    from media_inspector import MediaInspector
+
+    cfg = config if config is not None else Config.from_env()
+    owned_store = store is None
+    active_store = store if store is not None else EvidenceStore(cfg.dataset_dir)
+    active_client = client if client is not None else GeminiClient(cfg)
+    active_inspector = (
+        media_inspector
+        if media_inspector is not None
+        else MediaInspector(client=active_client, cache_path=cfg.cache_dir / "media_atlas.json")
     )
-    return 2
+    agent = CampaignAgent(cfg, active_store, active_client, active_inspector)
+
+    sample_req_path = cfg.dataset_dir / "sample_marketing_requests.csv"
+    if not sample_req_path.exists():
+        sample_req_path = SAMPLE_REQUESTS
+    sample_out_path = cfg.dataset_dir / "sample_output.csv"
+    if not sample_out_path.exists():
+        sample_out_path = SAMPLE_OUTPUT
+
+    try:
+        requests = active_store.load_requests(sample_req_path)
+        expected = load_expected(sample_out_path)
+        if case_filter:
+            wanted = set(case_filter)
+            requests = [r for r in requests if r["case_id"] in wanted]
+
+        totals = {
+            "allocations": 0,
+            "unallocated": 0,
+            "metrics": 0,
+            "all": 0,
+            "verified": 0,
+            "escalated": 0,
+        }
+        total_tokens = 0
+        total_cost_usd = 0.0
+        failing: list[str] = []
+
+        for req in requests:
+            cid = req["case_id"]
+            if cid not in expected:
+                print(f"{cid}: no expected row, skipped")
+                continue
+
+            plan, trace = agent.solve_case(req)
+            got_alloc = {
+                "allocations": [a.model_dump(mode="json") for a in plan.allocations],
+                "unallocated_budget_usd": plan.unallocated_budget_usd,
+            }
+            got_metrics = [m.model_dump(mode="json") for m in plan.decision_metrics]
+            diffs = diff_case(cid, got_alloc, got_metrics, expected[cid])
+
+            if trace.verification.passed:
+                totals["verified"] += 1
+            if trace.escalated:
+                totals["escalated"] += 1
+            total_tokens += sum(u.total_tokens for u in trace.usage_records)
+            total_cost_usd += sum(u.estimated_cost_usd for u in trace.usage_records)
+
+            ok_all = True
+            for part in ("allocations", "unallocated", "metrics"):
+                if not diffs[part]:
+                    totals[part] += 1
+                else:
+                    ok_all = False
+
+            if ok_all:
+                totals["all"] += 1
+                if verbose:
+                    print(
+                        f"PASS {cid} (model={trace.model_used}, attempts={trace.attempts}, "
+                        f"escalated={trace.escalated}, verified={trace.verification.passed})"
+                    )
+            else:
+                failing.append(cid)
+                print(
+                    f"FAIL {cid} ({req['objective']}, budget={req['budget_usd']:g}, "
+                    f"model={trace.model_used}, attempts={trace.attempts}, verified={trace.verification.passed})"
+                )
+                for part in ("allocations", "unallocated", "metrics"):
+                    for line in diffs[part]:
+                        print(f"   [{part}] {line}")
+                if trace.verification.hard_errors:
+                    print(f"   [verifier errors] {trace.verification.hard_errors}")
+                if trace.verification.warnings:
+                    print(f"   [verifier warnings] {trace.verification.warnings}")
+
+        n = len([r for r in requests if r["case_id"] in expected])
+        print()
+        print(f"allocations match: {totals['allocations']}/{n}")
+        print(f"unallocated match: {totals['unallocated']}/{n}")
+        print(f"metrics match:     {totals['metrics']}/{n}")
+        print(f"FULL CASE MATCH:   {totals['all']}/{n}")
+        print(f"verifier passed:   {totals['verified']}/{n}")
+        print(f"escalated cases:   {totals['escalated']}/{n}")
+        print(f"usage totals:      tokens={total_tokens}, est_cost_usd=${total_cost_usd:.6f}")
+        if failing:
+            print("failing cases: " + ", ".join(failing))
+        return 0 if totals["all"] == n else 1
+    finally:
+        if owned_store:
+            active_store.close()
 
 
 def main(argv: list[str] | None = None) -> int:
