@@ -115,7 +115,22 @@ def _as_str_list(val: Any) -> list[str]:
     if val is None:
         return []
     if isinstance(val, list):
-        return [str(v) for v in val if v is not None]
+        out: list[str] = []
+        for v in val:
+            if v is None:
+                continue
+            if isinstance(v, dict):
+                label = (
+                    v.get("arm_id")
+                    or v.get("name")
+                    or v.get("label")
+                    or v.get("ad_variant_id")
+                    or v.get("ad_id")
+                )
+                out.append(str(label) if label is not None else json.dumps(v, separators=(",", ":")))
+            else:
+                out.append(str(v))
+        return out
     if isinstance(val, str):
         return [val] if val.strip() else []
     return [str(val)]
@@ -396,6 +411,15 @@ def _parse_plan_from_text(
             comparisons = [ComparisonItem(**_normalize_comparison(item)) for item in cmp_list]
         except (ValidationError, TypeError, AttributeError) as exc:
             return None, f"Invalid comparisons entry: {exc}"
+        # Always preserve completed cutoff-visible analyzed A/B comparisons from the dossier
+        existing_comp_ids = {c.comparison_id for c in comparisons if c.comparison_id}
+        missing_analyzed = [
+            fb_c
+            for fb_c in fallback_plan.comparisons
+            if fb_c.status == "analyzed" and fb_c.comparison_id and fb_c.comparison_id not in existing_comp_ids
+        ]
+        if missing_analyzed:
+            comparisons = missing_analyzed + comparisons
     else:
         comparisons = list(fallback_plan.comparisons)
 
@@ -508,7 +532,7 @@ def _build_dossier_prompt(
 
     return (
         "Analyze the verified as_of Evidence Dossier below and produce the final campaign plan.\n"
-        "EFFICIENCY RULES:\n"
+        "EFFICIENCY & COMPLETENESS RULES:\n"
         "- `baseline_allocation` was ALREADY computed deterministically from all eligible scopes, "
         "spend caps, ad limits, and guardrails. DO NOT call `solve_allocation_tool` unless the "
         "request prose adds a NEW exclusion or extra cap not already reflected in `baseline_allocation`.\n"
@@ -517,12 +541,26 @@ def _build_dossier_prompt(
         "- OMIT `decision_metrics` from your JSON response (our deterministic Accountant automatically "
         "populates all exact verified `decision_metrics`) UNLESS you must include a `projected` forecast.\n"
         "- Only call `calc_test_feasibility_tool`, `math_scratchpad_tool`, or `get_peer_ads_tool` when "
-        "the request explicitly calls for test feasibility, word-problem arithmetic, or peer benchmarks.\n\n"
+        "the request explicitly calls for test feasibility, word-problem arithmetic, or peer benchmarks.\n"
+        "- MANDATORY CREATIVE & A/B POPULATING: Whenever the request asks for a creative edit, opening-shot "
+        "cut, copy/headline/CTA rewrite, peer angle adaptation, new creative brief, OR a controlled/future/"
+        "two-arm test of a creative element, populate BOTH `creative_recommendations` (with `ad_variant_id` "
+        "or null for new creative, `element`, `proposed_change`, `reference` citing exact timestamp/copy/"
+        "visual detail, `reason`, `source_id`) AND a `status: \"proposed\"` entry in `comparisons` (with "
+        "`comparison_id: null`, `arms` as 2 short strings, `varied`, `held_fixed`, `decision_rule`, plus "
+        "`estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, and `fits_deadline` whenever the "
+        "request or active ad limits mention test prices or test deadlines). If `ab_tests_evaluated` is "
+        "non-empty, ALSO include a `status: \"analyzed\"` entry with `comparison_id`, `arms` as arm ID "
+        "strings like [\"arm_01\",\"arm_02\"], `varied`, `held_fixed`, and `finding`.\n\n"
         "Return ONLY a single valid JSON object (no markdown commentary outside the JSON) with keys:\n"
         '  "allocations": [{"ad_variant_id": "...", "scope": {"scope_id": "..."}, "allocation_usd": 0}],\n'
         '  "unallocated_budget_usd": 0,\n'
-        '  "creative_recommendations": [...],\n'
-        '  "comparisons": [...],\n'
+        '  "creative_recommendations": [{"ad_variant_id": "ad_X or null", "element": "...", '
+        '"proposed_change": "...", "reference": "timestamp/copy/visual", "reason": "...", "source_id": "..."}],\n'
+        '  "comparisons": [{"status": "analyzed|proposed", "comparison_id": "ab-test_X or null", '
+        '"arms": ["arm A", "arm B"], "varied": ["..."], "held_fixed": ["..."], "finding": "...", '
+        '"decision_rule": "...", "estimated_cost_usd": 0, "available_for_test_usd": 0, '
+        '"fits_budget": true, "fits_deadline": true}],\n'
         '  "evidence_refs": [{"source_id": "...", "detail": "..."}],\n'
         '  "rationale": "..."\n\n'
         "EVIDENCE DOSSIER (JSON):\n"
