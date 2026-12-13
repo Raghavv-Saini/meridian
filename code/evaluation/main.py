@@ -430,10 +430,21 @@ def independent_sql_crosscheck(
         sql_sec_rate: float | None = None
         sql_sec_meets: bool | None = None
         if s_pending > 0:
-            errors.append(
-                f"independent_sql_check: funded pair {pair_label} has pending secondary evidence "
-                f"({sec_metric}) in secondary_reports.sqlite at as_of={as_of}"
+            # Allow bounded pending worst-case authorization when fixed-cohort worst-case clears the limit
+            from accountant import parse_bounded_pending_audit
+
+            audit = parse_bounded_pending_audit(request)
+            bounded_ok = (
+                audit is not None
+                and request.get("secondary_operator") == "<="
+                and request.get("secondary_limit_pct") is not None
+                and audit["worst_case_pct"] <= float(request["secondary_limit_pct"]) + 1e-9
             )
+            if not bounded_ok:
+                errors.append(
+                    f"independent_sql_check: funded pair {pair_label} has pending secondary evidence "
+                    f"({sec_metric}) in secondary_reports.sqlite at as_of={as_of}"
+                )
         elif s_settled == 0 or den_total == 0:
             warnings.append(
                 f"independent_sql_check: funded pair {pair_label} has missing/unavailable secondary "
