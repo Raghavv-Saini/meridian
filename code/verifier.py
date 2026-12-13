@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Iterator
 
+from accountant import parse_shared_caps
 from db_loader import EvidenceStore
 from schemas import CasePlan, VerificationResult
 
@@ -102,9 +103,12 @@ def _fundable_problem(request: dict[str, Any], m: dict[str, Any]) -> str | None:
     valid_primary_statuses = ("confirmed", "projected") if allow_projected else ("confirmed",)
     if primary.get("status") not in valid_primary_statuses:
         return f"primary status is {primary.get('status')!r}"
-    if secondary.get("status") != "confirmed":
-        return f"secondary status is {secondary.get('status')!r}"
-    if secondary.get("meets_limit") is not True:
+    sec_status = secondary.get("status")
+    if sec_status == "pending" and m.get("bounded_pending_authorized") is True:
+        pass
+    elif sec_status != "confirmed":
+        return f"secondary status is {sec_status!r}"
+    elif secondary.get("meets_limit") is not True:
         return f"secondary meets_limit is {secondary.get('meets_limit')!r} (failing or unproven)"
     outcomes = m.get("qualifying_outcomes")
     if not outcomes:
@@ -193,6 +197,20 @@ def verify_case_plan(
         if problem and amount > 0:
             errors.append(f"funds ineligible ad {ad}/{scope}: {problem}")
 
+    for cap in parse_shared_caps(request, raw_evidence):
+        covered = set(cap["ad_ids"])
+        cap_usd = float(cap["max_spend_usd"])
+        allocated_sum = sum(
+            float(alloc.allocation_usd)
+            for alloc in plan.allocations
+            if alloc.ad_variant_id in covered
+        )
+        if allocated_sum > cap_usd + BUDGET_TOLERANCE:
+            errors.append(
+                f"shared ad limit breach: {', '.join(sorted(covered))} allocated ${allocated_sum:.2f} "
+                f"> shared cap ${cap_usd:.2f}"
+            )
+
     if plan.unallocated_budget_usd < -BUDGET_TOLERANCE:
         errors.append(f"unallocated_budget_usd is negative ({plan.unallocated_budget_usd})")
     if abs(total + float(plan.unallocated_budget_usd) - budget) > BUDGET_TOLERANCE:
@@ -228,6 +246,45 @@ def verify_case_plan(
     for pair, amount in per_pair.items():
         if amount > 0 and pair not in reported:
             errors.append(f"funded {pair[0]}/{pair[1]} is missing from decision_metrics")
+
+    # 3b. Analyzed A/B comparison_id and arm_id provenance --------------------------------
+    ab_arms_by_comp: dict[str, set[str]] = {}
+    for row in raw_evidence.get("ab_tests") or []:
+        cid = row.get("comparison_id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        if isinstance(row.get("reported_on"), str) and row["reported_on"] > as_of:
+            continue
+        arms_set = ab_arms_by_comp.setdefault(cid, set())
+        for arm in row.get("arms") or []:
+            if isinstance(arm, dict) and arm.get("arm_id"):
+                arms_set.add(str(arm["arm_id"]))
+            elif isinstance(arm, str) and arm:
+                arms_set.add(arm)
+        if row.get("arm_id"):
+            arms_set.add(str(row["arm_id"]))
+
+    for idx, comp in enumerate(plan.comparisons):
+        if comp.status != "analyzed":
+            continue
+        if not comp.comparison_id:
+            errors.append(f"comparisons[{idx}]: analyzed comparison is missing comparison_id")
+            continue
+        if comp.comparison_id not in ab_arms_by_comp:
+            errors.append(
+                f"comparisons[{idx}]: analyzed comparison_id {comp.comparison_id} is not in visible ab_tests"
+            )
+            continue
+        recorded_arms = ab_arms_by_comp[comp.comparison_id]
+        if not comp.arms:
+            errors.append(f"comparisons[{idx}]: analyzed comparison {comp.comparison_id} has no arms")
+            continue
+        invented = [arm for arm in comp.arms if arm not in recorded_arms]
+        if invented:
+            errors.append(
+                f"comparisons[{idx}]: analyzed comparison {comp.comparison_id} has invented arm_id(s) "
+                f"{invented}; recorded arms are {sorted(recorded_arms)}"
+            )
 
     # 4. Prose smell-tests (warnings) -----------------------------------------------------------
     question = request.get("question") or ""

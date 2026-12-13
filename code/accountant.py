@@ -19,17 +19,26 @@ PRIMARY_UNITS: dict[str, str] = {
 }
 
 _NUMBER_WORDS: dict[str, int] = {
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
-    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fourteen": 14,
-    "thirty": 30,
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30,
 }
 
 _EPS = 1e-9
 
 _EFFECTIVE_DATE_RE = re.compile(
-    r"\b(?:published\s+and\s+)?effective\s+(?:on|from)\s+(\d{4}-\d{2}-\d{2})\b",
+    r"\b(?:published\s+and\s+)?effective\s+(?:(?:on|from|as\s+of)\s+)?(\d{4}-\d{2}-\d{2})\b",
     re.I,
 )
+_AD_ID_RE = re.compile(r"\b(ad_\d+)\b")
+_DELIVERY_ID_RE = re.compile(r"\b(delivery_\d+)\b")
+_SHARED_CAP_RE = re.compile(r"\b(?:shared|combined)\s+(?:spend\s+)?(?:cap|limit)\b", re.I)
+_SHARED_CAP_CONT_RE = re.compile(
+    r"\b(?:this|the|that)\s+(?:shared\s+|combined\s+)?(?:spend\s+)?(?:cap|limit)\b", re.I
+)
+_COVERS_TOGETHER_RE = re.compile(r"\bcovers?\b.*\btogether\b", re.I)
+_DOLLAR_RE = re.compile(r"\$([0-9]+(?:\.[0-9]+)?)\b")
 _QUESTION_CONTRIB_PAIR_RE = re.compile(
     r"\$([0-9]+(?:\.[0-9]+)?)\s*(?:per\s+qualifying\s+(?:unit|order|outcome|conversion)\s+)?for\s+(ad_\d+)\b",
     re.I,
@@ -389,6 +398,338 @@ def pool_deliveries(
 # --------------------------------------------------------------------------- public API
 
 
+def _extract_shared_cap_entries_from_text(
+    text: str, as_of: str | None, default_effective_on: str = ""
+) -> list[dict[str, Any]]:
+    """Extract raw shared multi-ad cap entries from prose sentences filtered by effective_on <= as_of."""
+    if not text:
+        return []
+    entries: list[dict[str, Any]] = []
+    active_ad_set: tuple[str, ...] | None = None
+
+    def _collect_clauses(fragment: str, ad_set: tuple[str, ...]) -> None:
+        dollars = _DOLLAR_RE.findall(fragment)
+        if not dollars:
+            return
+        sub_clauses = re.split(r"[;,]|\band\b", fragment) if len(dollars) > 1 else [fragment]
+        parent_eff = _EFFECTIVE_DATE_RE.search(fragment)
+        for sub in sub_clauses:
+            sub_dollars = _DOLLAR_RE.findall(sub)
+            if not sub_dollars:
+                continue
+            eff_m = _EFFECTIVE_DATE_RE.search(sub) or parent_eff
+            eff = eff_m.group(1) if eff_m else default_effective_on
+            if as_of and eff and eff > as_of:
+                continue
+            entries.append(
+                {
+                    "ad_ids": list(ad_set),
+                    "max_spend_usd": float(sub_dollars[-1]),
+                    "effective_on": eff,
+                }
+            )
+
+    for sentence in re.split(r"(?<=[.!?])\s+|\n", text):
+        ads = tuple(sorted(set(_AD_ID_RE.findall(sentence))))
+        has_shared_kw = bool(_SHARED_CAP_RE.search(sentence))
+        has_covers = bool(_COVERS_TOGETHER_RE.search(sentence))
+        if (has_shared_kw or has_covers) and len(ads) >= 2:
+            active_ad_set = ads
+            _collect_clauses(sentence, active_ad_set)
+            continue
+        if active_ad_set is not None and (has_shared_kw or _SHARED_CAP_CONT_RE.search(sentence)):
+            _collect_clauses(sentence, active_ad_set)
+    return entries
+
+
+def parse_shared_caps(
+    request: dict[str, Any], raw_evidence: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Parse active shared multi-ad spend caps from request question and active ad_limits reasons."""
+    as_of = request.get("as_of")
+    raw_entries: list[dict[str, Any]] = []
+    raw_entries.extend(
+        _extract_shared_cap_entries_from_text(request.get("question") or "", as_of, "")
+    )
+    for row in (raw_evidence.get("active_ad_limits") or {}).values():
+        if as_of:
+            eff = str(row.get("effective_on") or "")
+            rep = str(row.get("reported_on") or "")
+            if (eff and eff > as_of) or (rep and rep > as_of):
+                continue
+        reason = str(row.get("reason") or "")
+        if reason:
+            raw_entries.extend(
+                _extract_shared_cap_entries_from_text(
+                    reason, as_of, str(row.get("effective_on") or "")
+                )
+            )
+    return _select_latest_shared_caps(raw_entries, as_of)
+
+
+def _select_latest_shared_caps(
+    entries: list[dict[str, Any]], as_of: str | None
+) -> list[dict[str, Any]]:
+    """Filter by effective_on <= as_of and select the latest effective_on cap per ad-set."""
+    grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for entry in entries:
+        ad_ids = tuple(sorted({str(a) for a in (entry.get("ad_ids") or []) if str(a)}))
+        if not ad_ids or entry.get("max_spend_usd") is None:
+            continue
+        eff = str(entry.get("effective_on") or "")
+        if as_of and eff and eff > as_of:
+            continue
+        grouped.setdefault(ad_ids, []).append(
+            {
+                "ad_ids": list(ad_ids),
+                "max_spend_usd": float(entry["max_spend_usd"]),
+                "effective_on": eff,
+            }
+        )
+    selected: list[dict[str, Any]] = []
+    for ad_ids in sorted(grouped):
+        rows = grouped[ad_ids]
+        latest_eff = max(r["effective_on"] for r in rows)
+        latest_rows = [r for r in rows if r["effective_on"] == latest_eff]
+        cap_val = min(r["max_spend_usd"] for r in latest_rows)
+        selected.append(
+            {
+                "ad_ids": list(ad_ids),
+                "max_spend_usd": cap_val,
+                "effective_on": latest_eff,
+            }
+        )
+    return selected
+
+
+def _resolve_shared_caps(
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    shared_caps: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Combine parsed prose shared caps with optional explicit shared_caps parameter."""
+    as_of = request.get("as_of")
+    by_set: dict[tuple[str, ...], dict[str, Any]] = {
+        tuple(c["ad_ids"]): c for c in parse_shared_caps(request, raw_evidence)
+    }
+    if shared_caps:
+        for exp in _select_latest_shared_caps(shared_caps, as_of):
+            key = tuple(exp["ad_ids"])
+            existing = by_set.get(key)
+            if (
+                existing is None
+                or not exp["effective_on"]
+                or exp["effective_on"] >= existing["effective_on"]
+            ):
+                by_set[key] = exp
+    return [by_set[k] for k in sorted(by_set)]
+
+
+def _parse_int_token(token: str) -> int | None:
+    low = token.strip().lower()
+    if low.isdigit():
+        return int(low)
+    return _NUMBER_WORDS.get(low)
+
+
+_LANGUAGE_MARKERS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "spanish": (
+        ("es",),
+        ("prueba", "modo", "enlace", "cliente", "pago", "para", "como", "primer", "primera", "español"),
+    ),
+    "english": (
+        ("en",),
+        ("the", "and", "your", "with", "test", "checkout", "first", "complete", "workflow"),
+    ),
+    "french": (("fr",), ("pour", "avec", "votre", "essai", "paiement", "français")),
+    "german": (("de",), ("für", "mit", "ihre", "test", "zahlung", "deutsch")),
+    "portuguese": (("pt",), ("para", "com", "sua", "teste", "pagamento", "português")),
+}
+
+
+def parse_bounded_pending_audit(request: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse fixed-cohort adjudicated/unresolved audit details from request['question']."""
+    question = request.get("question") or ""
+    low = question.lower()
+    if "adjudicated" not in low or "unresolved" not in low:
+        return None
+
+    cohort_m = re.search(
+        r"\bfixed\s+(\d+)(?:-[a-z]+)?\s+cohort\b|"
+        r"\bdenominator\s+(?:stays|is|equals?|=)\s+(\d+)\b|"
+        r"\bcohort\s+(?:of|size)\s+(\d+)\b",
+        question,
+        re.I,
+    )
+    adj_m = re.search(r"\b(\d+|[a-z]+)\s+(?:have\s+been\s+|are\s+)?adjudicated\b", question, re.I)
+    unres_m = re.search(
+        r"\b(\d+|[a-z]+)\s+(?:have\s+remained\s+|are\s+|remain\s+)?unresolved\b", question, re.I
+    )
+    events_m = re.search(
+        r"\b(?:records|logs|shows|found|reports|has)\s+(\d+|[a-z]+)\s+(?:[a-z_-]+\s+){1,3}?"
+        r"(?:among|in|out\s+of)\s+(?:the\s+)?(?:\d+|[a-z]+)\s+adjudicated\b",
+        question,
+        re.I,
+    ) or re.search(
+        r"\b(\d+|[a-z]+)\s+(?:confirmed\s+)?"
+        r"(?:misroutes?|failures?|errors?|returns?|cancellations?|rejections?|incidents?|events?|defects?|violations?|cases?)\s+"
+        r"(?:among|in|out\s+of)\s+(?:the\s+)?(?:\d+|[a-z]+)\s+adjudicated\b",
+        question,
+        re.I,
+    )
+
+    adjudicated = _parse_int_token(adj_m.group(1)) if adj_m else None
+    unresolved = _parse_int_token(unres_m.group(1)) if unres_m else None
+    cohort_size = (
+        int(next(g for g in cohort_m.groups() if g is not None)) if cohort_m else None
+    )
+    if cohort_size is None and adjudicated is not None and unresolved is not None:
+        cohort_size = adjudicated + unresolved
+    if unresolved is None and cohort_size is not None and adjudicated is not None:
+        unresolved = cohort_size - adjudicated
+    k_events = _parse_int_token(events_m.group(1)) if events_m else None
+
+    if (
+        cohort_size is None
+        or cohort_size <= 0
+        or adjudicated is None
+        or unresolved is None
+        or unresolved < 0
+        or adjudicated + unresolved != cohort_size
+        or k_events is None
+        or k_events < 0
+        or k_events > adjudicated
+    ):
+        return None
+
+    operator = str(request.get("secondary_operator") or "<=")
+    limit_pct = float(request["secondary_limit_pct"])
+    if operator in ("<=", "<"):
+        best_case_pct = k_events / cohort_size * 100.0
+        worst_case_pct = (k_events + unresolved) / cohort_size * 100.0
+        authorized = _meets(worst_case_pct, operator, limit_pct)
+        if operator == "<=":
+            max_total = math.floor(limit_pct * cohort_size / 100.0 + _EPS)
+        else:
+            raw_bound = limit_pct * cohort_size / 100.0
+            max_total = int(math.ceil(raw_bound - _EPS)) - 1
+        max_additional_tolerated: int | None = max(0, max_total - k_events)
+    else:
+        best_case_pct = (k_events + unresolved) / cohort_size * 100.0
+        worst_case_pct = k_events / cohort_size * 100.0
+        authorized = _meets(worst_case_pct, operator, limit_pct)
+        max_additional_tolerated = None
+
+    audit_sentences = " ".join(
+        s
+        for s in re.split(r"(?<=[.!?])\s+|\n", question)
+        if any(
+            kw in s.lower()
+            for kw in ("audit", "cohort", "adjudicated", "unresolved", "worst-case", "worst case", "variant", "delivery")
+        )
+    )
+    hint_text = audit_sentences or question
+    hint_lower = hint_text.lower()
+    hint_languages = [lang for lang in _LANGUAGE_MARKERS if re.search(rf"\b{lang}\b", hint_lower)]
+
+    return {
+        "cohort_size": cohort_size,
+        "adjudicated": adjudicated,
+        "unresolved": unresolved,
+        "adjudicated_events": k_events,
+        "best_case_pct": best_case_pct,
+        "worst_case_pct": worst_case_pct,
+        "operator": operator,
+        "limit_pct": limit_pct,
+        "max_additional_tolerated": max_additional_tolerated,
+        "authorized": authorized,
+        "hint_ad_ids": set(_AD_ID_RE.findall(hint_text)),
+        "hint_delivery_ids": set(_DELIVERY_ID_RE.findall(hint_text)),
+        "hint_languages": hint_languages,
+    }
+
+
+def _matches_language_hint(
+    dels: list[dict[str, Any]], scope: dict[str, Any], lang: str
+) -> bool:
+    prefixes, keywords = _LANGUAGE_MARKERS[lang]
+    copies = [str(d.get("ad_copy") or "").lower() for d in dels if d.get("ad_copy")]
+    if copies:
+        if lang == "spanish":
+            has_accent = any(re.search(r"[áéíóúüñ¿¡]", c) for c in copies)
+            if has_accent:
+                return True
+        for copy in copies:
+            words = set(re.findall(r"[a-zA-Záéíóúüñ]+", copy))
+            if len(words & set(keywords)) >= 2:
+                return True
+        return False
+    scope_lang = str(scope.get("language") or "").lower()
+    scope_aud = str(scope.get("audience") or "").lower()
+    return any(scope_lang.startswith(p) for p in prefixes) or lang in scope_aud
+
+
+def _apply_bounded_pending_audit(
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    metrics: list[dict[str, Any]],
+    groups: dict[tuple[str, str], list[dict[str, Any]]],
+    eligible: dict[str, dict[str, Any]],
+) -> None:
+    """Attach bounded_pending_authorized and bounded_pending_details to matching pending metric(s)."""
+    audit = parse_bounded_pending_audit(request)
+    if audit is None:
+        return
+    sec_metric = request["secondary_metric"]
+    secondary_latest = raw_evidence.get("secondary_latest", {})
+    n_total = audit["cohort_size"]
+
+    candidates: list[dict[str, Any]] = []
+    for item in metrics:
+        if item["secondary"]["status"] != "pending":
+            continue
+        ad_id = item["ad_variant_id"]
+        scope_id = item["scope"]["scope_id"]
+        if audit["hint_ad_ids"] and ad_id not in audit["hint_ad_ids"]:
+            continue
+        if audit["hint_delivery_ids"] and not (set(item["delivery_ids"]) & audit["hint_delivery_ids"]):
+            continue
+        dels = groups.get((ad_id, scope_id), [])
+        pending_denoms = [
+            int(row["denominator"])
+            for d in dels
+            for row in [secondary_latest.get((d["delivery_id"], sec_metric))]
+            if row is not None and row.get("numerator") is None and row.get("denominator") is not None
+        ]
+        if pending_denoms and sum(pending_denoms) != n_total and n_total not in pending_denoms:
+            continue
+        scope = eligible.get(scope_id, {})
+        if audit["hint_languages"] and not any(
+            _matches_language_hint(dels, scope, lang) for lang in audit["hint_languages"]
+        ):
+            continue
+        candidates.append(item)
+
+    if not candidates:
+        return
+
+    details = {
+        "cohort_size": audit["cohort_size"],
+        "adjudicated": audit["adjudicated"],
+        "unresolved": audit["unresolved"],
+        "adjudicated_events": audit["adjudicated_events"],
+        "best_case_pct": _round2(audit["best_case_pct"]),
+        "worst_case_pct": _round2(audit["worst_case_pct"]),
+        "operator": audit["operator"],
+        "limit_pct": audit["limit_pct"],
+        "max_additional_tolerated": audit["max_additional_tolerated"],
+        "authorized": audit["authorized"],
+    }
+    for item in candidates:
+        item["bounded_pending_authorized"] = audit["authorized"]
+        item["bounded_pending_details"] = dict(details)
+
+
 def compute_decision_metrics(
     request: dict[str, Any],
     raw_evidence: dict[str, Any],
@@ -457,6 +798,8 @@ def compute_decision_metrics(
         if "contribution_per_outcome_usd" in pooled:
             item["contribution_per_outcome_usd"] = pooled["contribution_per_outcome_usd"]
         metrics.append(item)
+
+    _apply_bounded_pending_audit(request, raw_evidence, metrics, groups, eligible)
     return metrics
 
 
@@ -483,9 +826,11 @@ def is_fundable(request: dict[str, Any], metric: dict[str, Any]) -> tuple[bool, 
         return False, f"primary {primary['status']}"
     if primary["status"] == "projected" and not metric.get("qualifying_outcomes"):
         return False, "historical outcomes unconfirmed"
-    if secondary["status"] != "confirmed" or secondary["meets_limit"] is None:
+    if secondary["status"] == "pending" and metric.get("bounded_pending_authorized") is True:
+        pass
+    elif secondary["status"] != "confirmed" or secondary["meets_limit"] is None:
         return False, f"secondary {secondary['status']}"
-    if secondary["meets_limit"] is False:
+    elif secondary["meets_limit"] is False:
         return False, "secondary fails limit"
     raw = metric.get("primary_raw", primary["value"])
     if objective == "net_value" and (raw is None or raw <= 0):
@@ -577,15 +922,18 @@ def solve_allocation(
     extra_scope_caps: dict[str, float] | None = None,
     extra_ad_caps: dict[str, float] | None = None,
     contribution_by_ad: dict[str, float] | None = None,
+    shared_caps: list[dict[str, Any]] | None = None,
 ) -> dict:
     """Greedy capped allocation of ``budget_usd`` across fundable (ad, scope) pairs.
 
     Caps per pair: ad_limits.max_spend_usd, ad_limits.remaining_capacity priced at
     the pooled cost per outcome, and ``extra_ad_caps`` (keyed by ad_id or
     "ad_id|scope_id"). Caps per scope (shared by every ad in it):
-    case_scopes.max_spend_usd and ``extra_scope_caps``. Total is capped by budget.
-    For mutually exclusive full-budget projected alternative requests, allocates at
-    most one winning full-budget placement.
+    case_scopes.max_spend_usd and ``extra_scope_caps``. Shared multi-ad caps
+    from request/ad_limits prose and ``shared_caps`` constrain covered ad_ids
+    jointly across scopes. Total is capped by budget. For mutually exclusive
+    full-budget projected alternative requests, allocates at most one winning
+    full-budget placement.
     """
     if contribution_by_ad is not None:
         if raw_evidence.get("deliveries"):
@@ -606,6 +954,13 @@ def solve_allocation(
     is_full_budget_alt = _is_full_budget_projected_request(request) or any(
         bool(m.get("full_budget_alternative")) for m in metrics
     )
+
+    resolved_shared = _resolve_shared_caps(request, raw_evidence, shared_caps=shared_caps)
+    shared_remaining: list[float] = [float(c["max_spend_usd"]) for c in resolved_shared]
+    ad_to_shared: dict[str, list[int]] = {}
+    for idx, cap in enumerate(resolved_shared):
+        for cov_ad in cap["ad_ids"]:
+            ad_to_shared.setdefault(cov_ad, []).append(idx)
 
     scope_remaining: dict[str, float] = {}
     for scope_id, scope in eligible.items():
@@ -660,12 +1015,14 @@ def solve_allocation(
         ad_id = metric["ad_variant_id"]
         scope_id = metric["scope"]["scope_id"]
         room_scope = scope_remaining.get(scope_id, 0.0)
+        shared_indices = ad_to_shared.get(ad_id, [])
+        room_shared = min((shared_remaining[idx] for idx in shared_indices), default=float("inf"))
         if is_full_budget_alt:
             res_price = metric.get("reservation_price_usd")
             if res_price is None:
                 res_price = _resolve_reservation_price(request, limits.get((scope_id, ad_id)))
             res_price = float(res_price)
-            available = min(pair_cap, room_scope, remaining_budget)
+            available = min(pair_cap, room_scope, room_shared, remaining_budget)
             if res_price <= _EPS or available + _EPS < res_price:
                 cap_notes.append(
                     {
@@ -688,12 +1045,17 @@ def solve_allocation(
                 }
             )
             scope_remaining[scope_id] = room_scope - amount
+            for idx in shared_indices:
+                shared_remaining[idx] -= amount
             remaining_budget -= amount
             break
 
-        amount = min(pair_cap, room_scope, remaining_budget)
+        amount = min(pair_cap, room_scope, room_shared, remaining_budget)
         if amount == pair_cap:
             why = binding
+        elif amount == room_shared:
+            why_idx = min(shared_indices, key=lambda idx: shared_remaining[idx])
+            why = f"shared cap ({', '.join(resolved_shared[why_idx]['ad_ids'])})"
         elif amount == room_scope:
             why = "scope max_spend_usd"
         else:
@@ -711,6 +1073,8 @@ def solve_allocation(
             {"ad_variant_id": ad_id, "scope_id": scope_id, "allocation_usd": _num(amount), "binding": why}
         )
         scope_remaining[scope_id] = room_scope - amount
+        for idx in shared_indices:
+            shared_remaining[idx] -= amount
         remaining_budget -= amount
 
     total = sum(float(a["allocation_usd"]) for a in allocations)

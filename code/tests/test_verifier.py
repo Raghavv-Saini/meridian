@@ -313,6 +313,147 @@ def test_does_not_mutate_inputs() -> None:
     assert ev == ev0 and mt == mt0
 
 
+def test_rejects_shared_multi_ad_cap_breach_from_question() -> None:
+    req = make_request(
+        question=(
+            "The shared cap covers ad_1 and ad_2 together. "
+            "The shared cap published and effective on 2026-01-01 was $70. "
+            "The shared cap published and effective on 2026-01-05 is $50. "
+            "The shared cap published and effective on 2026-01-20 is $10."
+        )
+    )
+    # 30 + 30 = 60 > active shared cap 50 (future 2026-01-20 $10 cap ignored)
+    bad = verify(make_plan([("ad_1", "scope_a", 30.0), ("ad_2", "scope_a", 30.0)]), request=req)
+    assert not bad.passed
+    assert "shared" in errors_text(bad)
+
+    # 30 + 20 = 50 <= active shared cap 50 passes
+    good = verify(make_plan([("ad_1", "scope_a", 30.0), ("ad_2", "scope_a", 20.0)]), request=req)
+    assert good.passed, good.hard_errors
+
+
+def test_rejects_shared_multi_ad_cap_breach_from_ad_limits_reason() -> None:
+    ev = make_evidence()
+    ev["active_ad_limits"][("scope_c", "ad_3")] = {
+        "limit_id": "ad-limit_shared",
+        "scope_id": "scope_c",
+        "ad_id": "ad_3",
+        "max_spend_usd": 50.0,
+        "effective_on": "2026-01-05",
+        "reported_on": "2026-01-05",
+        "reason": "The shared cap covers ad_1 and ad_3 together. The shared cap effective on 2026-01-05 is $45.",
+    }
+    bad = verify(make_plan([("ad_1", "scope_a", 25.0), ("ad_3", "scope_c", 25.0)]), evidence=ev)
+    assert not bad.passed
+    assert "shared" in errors_text(bad)
+
+
+def test_allows_bounded_pending_when_authorized_and_rejects_unauthorized() -> None:
+    mt_auth = make_metrics()
+    for m in mt_auth:
+        if m["ad_variant_id"] == "ad_4":
+            m["bounded_pending_authorized"] = True
+            m["bounded_pending_details"] = {"best_case_pct": 0.0, "worst_case_pct": 2.0}
+    res_ok = verify(make_plan([("ad_4", "scope_a", 20.0)]), metrics=mt_auth)
+    assert res_ok.passed, res_ok.hard_errors
+
+    mt_unauth = make_metrics()
+    for m in mt_unauth:
+        if m["ad_variant_id"] == "ad_4":
+            m["bounded_pending_authorized"] = False
+    res_bad = verify(make_plan([("ad_4", "scope_a", 20.0)]), metrics=mt_unauth)
+    assert not res_bad.passed
+    assert "ad_4" in errors_text(res_bad)
+
+
+def test_rejects_invented_analyzed_ab_comparison_id_and_arm_ids() -> None:
+    ev = make_evidence()
+    ev["ab_tests"] = [
+        {
+            "comparison_id": "ab-test_1",
+            "reported_on": "2026-01-08",
+            "arms": [
+                {"arm_id": "arm_01", "delivery_ids": ["del_1"]},
+                {"arm_id": "arm_02", "delivery_ids": ["del_2"]},
+            ],
+        }
+    ]
+    valid_plan = make_plan(
+        [("ad_2", "scope_a", 40.0)],
+        comparisons=[
+            {
+                "status": "analyzed",
+                "comparison_id": "ab-test_1",
+                "arms": ["arm_01", "arm_02"],
+                "varied": ["copy"],
+                "held_fixed": ["audience", "placement"],
+                "finding": "arm_01 outperformed arm_02.",
+            },
+            {
+                "status": "proposed",
+                "comparison_id": None,
+                "arms": ["current hook", "new hook"],
+                "varied": ["hook"],
+                "held_fixed": ["audience", "placement"],
+                "decision_rule": "switch if better",
+            },
+        ],
+    )
+    ok = verify(valid_plan, evidence=ev)
+    assert ok.passed, ok.hard_errors
+
+    bad_arm_plan = make_plan(
+        [("ad_2", "scope_a", 40.0)],
+        comparisons=[
+            {
+                "status": "analyzed",
+                "comparison_id": "ab-test_1",
+                "arms": ["arm_01", "arm_99"],
+                "varied": ["copy"],
+                "held_fixed": ["audience"],
+                "finding": "invented arm",
+            }
+        ],
+    )
+    bad_arm = verify(bad_arm_plan, evidence=ev)
+    assert not bad_arm.passed
+    assert "arm_99" in errors_text(bad_arm)
+
+    bad_comp_plan = make_plan(
+        [("ad_2", "scope_a", 40.0)],
+        comparisons=[
+            {
+                "status": "analyzed",
+                "comparison_id": "ab-test_999",
+                "arms": ["arm_01", "arm_02"],
+                "varied": ["copy"],
+                "held_fixed": ["audience"],
+                "finding": "invented comparison",
+            }
+        ],
+    )
+    bad_comp = verify(bad_comp_plan, evidence=ev)
+    assert not bad_comp.passed
+    assert "ab-test_999" in errors_text(bad_comp)
+
+    missing_comp_plan = make_plan(
+        [("ad_2", "scope_a", 40.0)],
+        comparisons=[
+            {
+                "status": "analyzed",
+                "comparison_id": None,
+                "arms": ["arm_01", "arm_02"],
+                "varied": ["copy"],
+                "held_fixed": ["audience"],
+                "finding": "missing comparison_id",
+            }
+        ],
+    )
+    missing_comp = verify(missing_comp_plan, evidence=ev)
+    assert not missing_comp.passed
+    assert "comparison_id" in errors_text(missing_comp)
+
+
 # ---------------------------------------------------------------------------
 # Verifier: prose smell-tests (warnings)
 # ---------------------------------------------------------------------------

@@ -445,3 +445,186 @@ def test_full_budget_alternatives_allocate_at_most_one_even_with_extra_budget():
     assert plan["allocations"][0]["ad_variant_id"] == "ad_01"
     assert plan["allocations"][0]["allocation_usd"] == 125
     assert plan["unallocated_budget_usd"] == 175
+
+
+def test_case_82_shared_multi_ad_cap_uses_latest_effective_date():
+    store, scored = _store_and_scored()
+    req = scored["case_82"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    plan = solve_allocation(req, metrics, raw)
+
+    by_pair = {
+        (a["ad_variant_id"], a["scope"]["scope_id"]): a["allocation_usd"]
+        for a in plan["allocations"]
+    }
+    # Latest effective_on <= 2026-10-06 is 2026-10-05 ($110, NOT 2026-09-29 $133).
+    # ad_135 (CPO 5.09) takes its $72 ad limit; ad_136 (CPO 8.15) takes remaining $38.
+    assert by_pair == {("ad_135", "scope_1381"): 72, ("ad_136", "scope_1382"): 38}
+    assert plan["unallocated_budget_usd"] == 15
+
+
+def test_case_207_shared_multi_ad_cap_leaves_remainder_unallocated():
+    store, scored = _store_and_scored()
+    req = scored["case_207"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    plan = solve_allocation(req, metrics, raw)
+
+    by_pair = {
+        (a["ad_variant_id"], a["scope"]["scope_id"]): a["allocation_usd"]
+        for a in plan["allocations"]
+    }
+    # Shared cap effective 2026-08-24 is $105 for ad_131 + ad_132: 70 + 35 = 105, leaving $15.
+    assert by_pair == {("ad_131", "scope_1394"): 70, ("ad_132", "scope_1395"): 35}
+    assert plan["unallocated_budget_usd"] == 15
+
+
+def test_all_18_scored_shared_cap_cases_respect_latest_active_cap():
+    expected_unallocated = {
+        "case_82": 15,
+        "case_143": 0,
+        "case_165": 0,
+        "case_207": 15,
+        "case_221": 15,
+        "case_264": 0,
+        "case_332": 15,
+        "case_333": 15,
+        "case_375": 15,
+        "case_383": 0,
+        "case_386": 0,
+        "case_392": 15,
+        "case_401": 0,
+        "case_416": 15,
+        "case_495": 0,
+        "case_500": 0,
+        "case_515": 0,
+        "case_523": 15,
+    }
+    store, scored = _store_and_scored()
+    for cid, exp_unalloc in expected_unallocated.items():
+        req = scored[cid]
+        raw = store.get_case_raw_evidence(req)
+        metrics = compute_decision_metrics(req, raw)
+        plan = solve_allocation(req, metrics, raw)
+        assert plan["unallocated_budget_usd"] == exp_unalloc, f"{cid}: {plan}"
+
+
+def test_shared_caps_explicit_param_and_ad_limit_reason_filter_effective_date():
+    req = {
+        "case_id": "synth_shared",
+        "campaign_id": "campaign_01",
+        "question": "Allocate across a1 and a2.",
+        "as_of": "2026-06-10",
+        "budget_usd": 100.0,
+        "objective": "cost_per_outcome",
+        "success_event": "order",
+        "outcome_value_usd": None,
+        "incentive_cost_usd": None,
+        "secondary_metric": "return_rate",
+        "secondary_operator": "<=",
+        "secondary_limit_pct": 10.0,
+    }
+    raw = {
+        "brief_text": "",
+        "scopes": [
+            {"scope_id": "s1", "eligible": 1, "max_spend_usd": 100.0},
+            {"scope_id": "s2", "eligible": 1, "max_spend_usd": 100.0},
+        ],
+        "deliveries": [
+            {"delivery_id": "d1", "scope_id": "s1", "ad_id": "ad_1", "spend_usd": 50.0, "ad_source": "campaign", "delivery_date": "2026-06-01"},
+            {"delivery_id": "d2", "scope_id": "s2", "ad_id": "ad_2", "spend_usd": 50.0, "ad_source": "campaign", "delivery_date": "2026-06-01"},
+        ],
+        "outcomes_latest": {
+            ("d1", "order"): {"report_id": "o1", "delivery_id": "d1", "event": "order", "stage": "outcome", "count": 10, "reported_on": "2026-06-05", "settles_on": None},
+            ("d2", "order"): {"report_id": "o2", "delivery_id": "d2", "event": "order", "stage": "outcome", "count": 5, "reported_on": "2026-06-05", "settles_on": None},
+        },
+        "secondary_latest": {
+            ("d1", "return_rate"): {"report_id": "r1", "delivery_id": "d1", "metric": "return_rate", "numerator": 0, "denominator": 10, "window_days": 7, "reported_on": "2026-06-05", "settles_on": None},
+            ("d2", "return_rate"): {"report_id": "r2", "delivery_id": "d2", "metric": "return_rate", "numerator": 0, "denominator": 5, "window_days": 7, "reported_on": "2026-06-05", "settles_on": None},
+        },
+        "active_ad_limits": {
+            ("s1", "ad_1"): {"limit_id": "l1", "scope_id": "s1", "ad_id": "ad_1", "max_spend_usd": 45.0, "remaining_capacity": None, "effective_on": "2026-06-01", "reported_on": "2026-06-01", "reason": "Placement cap."},
+            ("s2", "ad_2"): {"limit_id": "l2", "scope_id": "s2", "ad_id": "ad_2", "max_spend_usd": 45.0, "remaining_capacity": None, "effective_on": "2026-06-01", "reported_on": "2026-06-01", "reason": "Placement cap."},
+        },
+        "ab_tests": [],
+    }
+    metrics = compute_decision_metrics(req, raw)
+    shared_caps = [
+        {"ad_ids": ["ad_1", "ad_2"], "max_spend_usd": 85.0, "effective_on": "2026-06-01"},
+        {"ad_ids": ["ad_1", "ad_2"], "max_spend_usd": 65.0, "effective_on": "2026-06-09"},
+        {"ad_ids": ["ad_1", "ad_2"], "max_spend_usd": 20.0, "effective_on": "2026-06-15"},
+    ]
+    plan = solve_allocation(req, metrics, raw, shared_caps=shared_caps)
+    by_ad = {a["ad_variant_id"]: a["allocation_usd"] for a in plan["allocations"]}
+    assert by_ad == {"ad_1": 45, "ad_2": 20}
+    assert plan["unallocated_budget_usd"] == 35
+
+    # Active ad_limits reason with shared cap also enforced when shared_caps param is omitted
+    raw_reason = {
+        **raw,
+        "active_ad_limits": {
+            ("s1", "ad_1"): {
+                "limit_id": "l1", "scope_id": "s1", "ad_id": "ad_1", "max_spend_usd": 45.0,
+                "remaining_capacity": None, "effective_on": "2026-06-09", "reported_on": "2026-06-09",
+                "reason": "The shared cap covers ad_1 and ad_2 together. The shared cap effective on 2026-06-09 is $60.",
+            },
+            ("s2", "ad_2"): {
+                "limit_id": "l2", "scope_id": "s2", "ad_id": "ad_2", "max_spend_usd": 45.0,
+                "remaining_capacity": None, "effective_on": "2026-06-09", "reported_on": "2026-06-09",
+                "reason": "Current cap.",
+            },
+        },
+    }
+    plan2 = solve_allocation(req, metrics, raw_reason)
+    by_ad2 = {a["ad_variant_id"]: a["allocation_usd"] for a in plan2["allocations"]}
+    assert by_ad2 == {"ad_1": 45, "ad_2": 15}
+    assert plan2["unallocated_budget_usd"] == 40
+
+
+def test_case_642_bounded_pending_worst_case_authorizes_spanish_variant():
+    store, scored = _store_and_scored()
+    req = scored["case_642"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    es = by_ad["ad_191"]
+    assert es["secondary"]["status"] == "pending"
+    assert es["secondary"]["meets_limit"] is None
+    assert es["bounded_pending_authorized"] is True
+    assert es["bounded_pending_details"]["cohort_size"] == 100
+    assert es["bounded_pending_details"]["adjudicated"] == 98
+    assert es["bounded_pending_details"]["unresolved"] == 2
+    assert es["bounded_pending_details"]["adjudicated_events"] == 0
+    assert es["bounded_pending_details"]["best_case_pct"] == 0.0
+    assert es["bounded_pending_details"]["worst_case_pct"] == 2.0
+    assert es["bounded_pending_details"]["max_additional_tolerated"] == 2
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_191", "scope": {"scope_id": "scope_1462"}, "allocation_usd": 140}
+    ]
+    assert plan["unallocated_budget_usd"] == 0
+
+
+def test_case_643_bounded_pending_worst_case_blocks_spanish_variant_and_funds_english():
+    store, scored = _store_and_scored()
+    req = scored["case_643"]
+    raw = store.get_case_raw_evidence(req)
+    metrics = compute_decision_metrics(req, raw)
+    by_ad = {m["ad_variant_id"]: m for m in metrics}
+
+    es = by_ad["ad_191"]
+    assert es["secondary"]["status"] == "pending"
+    assert es["secondary"]["meets_limit"] is None
+    assert es["bounded_pending_authorized"] is False
+    assert es["bounded_pending_details"]["best_case_pct"] == 1.0
+    assert es["bounded_pending_details"]["worst_case_pct"] == 3.0
+    assert es["bounded_pending_details"]["max_additional_tolerated"] == 1
+
+    plan = solve_allocation(req, metrics, raw)
+    assert plan["allocations"] == [
+        {"ad_variant_id": "ad_107", "scope": {"scope_id": "scope_1464"}, "allocation_usd": 140}
+    ]
+    assert plan["unallocated_budget_usd"] == 0

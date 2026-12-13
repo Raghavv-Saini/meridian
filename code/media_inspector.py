@@ -43,6 +43,90 @@ def _format_range_label(start_sec: float, end_sec: float) -> str:
     return f"{_format_mmss(start_sec)}-{_format_mmss(end_sec)}"
 
 
+def _normalize_window_bounds(window_bounds: tuple[int, int] | None) -> tuple[int, int] | None:
+    if window_bounds is None:
+        return None
+    start_ms = max(0, int(window_bounds[0]))
+    end_ms = max(start_ms, int(window_bounds[1]))
+    return (start_ms, end_ms)
+
+
+def _format_window_label(window_bounds: tuple[int, int] | None) -> str:
+    if window_bounds is None:
+        return "full"
+    start_ms, end_ms = window_bounds
+    return f"{start_ms / 1000.0:.1f}s-{end_ms / 1000.0:.1f}s"
+
+
+def _compute_window_bounds_from_segments(
+    segments: list[dict[str, Any]],
+) -> tuple[int, int] | None:
+    starts: list[int] = []
+    ends: list[int] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        s_ms = seg.get("segment_start_ms")
+        e_ms = seg.get("segment_end_ms")
+        if s_ms is not None and e_ms is not None:
+            starts.append(int(s_ms))
+            ends.append(int(e_ms))
+    if not starts or not ends:
+        return None
+    start_ms = max(0, min(starts))
+    end_ms = max(start_ms, max(ends))
+    return (start_ms, end_ms)
+
+
+def _truncate_text(value: Any, max_chars: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _compact_dossier_entry(
+    inspection: dict[str, Any],
+    default_window_label: str = "full",
+) -> dict[str, Any]:
+    """Build a bounded, prompt-ready visual dossier entry for a single ad_id."""
+    shots_compact: list[dict[str, Any]] = []
+    for shot in (inspection.get("shots") or [])[:8]:
+        if not isinstance(shot, dict):
+            continue
+        shots_compact.append(
+            {
+                "timestamp_label": str(shot.get("timestamp_label") or ""),
+                "visual": _truncate_text(shot.get("visual") or "", 200),
+                "on_screen_text": _truncate_text(shot.get("on_screen_text") or "", 120),
+                "cta_moment": bool(shot.get("cta_moment", False)),
+            }
+        )
+
+    return {
+        "media_type": str(inspection.get("media_type") or "unknown"),
+        "visual_summary": _truncate_text(inspection.get("summary") or "", 400),
+        "visual_inventory": [
+            _truncate_text(item, 100)
+            for item in (inspection.get("visual_inventory") or [])[:12]
+            if str(item).strip()
+        ],
+        "on_screen_text": [
+            _truncate_text(item, 120)
+            for item in (inspection.get("on_screen_text") or [])[:12]
+            if str(item).strip()
+        ],
+        "cta_elements": [
+            _truncate_text(item, 120)
+            for item in (inspection.get("cta_elements") or [])[:8]
+            if str(item).strip()
+        ],
+        "detected_language": str(inspection.get("detected_language") or "unknown"),
+        "window_label": str(inspection.get("window_label") or default_window_label),
+        "shots": shots_compact,
+    }
+
+
 def _guess_mime_type(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in _MIME_OVERRIDES:
@@ -192,14 +276,17 @@ class MediaInspector:
 
     def __init__(
         self,
-        client: GeminiClient,
+        client: GeminiClient | None = None,
         cache_path: Path | None = None,
         prompt_path: Path | None = None,
     ) -> None:
         self.client = client
-        self.cache_path = Path(cache_path) if cache_path is not None else (
-            client.config.cache_dir / "media_atlas.json"
-        )
+        if cache_path is not None:
+            self.cache_path = Path(cache_path)
+        elif client is not None:
+            self.cache_path = client.config.cache_dir / "media_atlas.json"
+        else:
+            self.cache_path = Path(__file__).resolve().parent / ".cache" / "media_atlas.json"
         self.prompt_path = Path(prompt_path) if prompt_path is not None else DEFAULT_PROMPT_PATH
         self._lock = threading.Lock()
         self._system_prompt = self._load_prompt()
@@ -247,7 +334,11 @@ class MediaInspector:
             raw_items = [line.strip() for line in str(media_path).splitlines() if line.strip()]
 
         resolved: list[Path] = []
-        base_root = media_root or self.client.config.dataset_dir
+        base_root = (
+            Path(media_root)
+            if media_root is not None
+            else (self.client.config.dataset_dir if self.client is not None else Path.cwd())
+        )
         for item in raw_items:
             p = Path(item)
             if p.is_absolute() or p.exists():
@@ -265,17 +356,47 @@ class MediaInspector:
             resolved.append(cand1)
         return resolved
 
-    def _canonical_cache_key(self, paths: list[Path]) -> str:
-        dataset_root = self.client.config.dataset_dir.resolve()
+    def _canonical_cache_key(
+        self, paths: list[Path], media_root: Path | None = None
+    ) -> str:
+        candidate_roots: list[Path] = []
+        if self.client is not None:
+            candidate_roots.append(self.client.config.dataset_dir.resolve())
+        if media_root is not None:
+            mr = Path(media_root).resolve()
+            if mr not in candidate_roots:
+                candidate_roots.append(mr)
+
         parts: list[str] = []
         for p in paths:
             rp = p.resolve()
-            try:
-                rel = rp.relative_to(dataset_root).as_posix()
-                parts.append(rel)
-            except ValueError:
-                parts.append(rp.as_posix())
+            rel_str: str | None = None
+            for root in candidate_roots:
+                try:
+                    rel_str = rp.relative_to(root).as_posix()
+                    break
+                except ValueError:
+                    continue
+            parts.append(rel_str if rel_str is not None else rp.as_posix())
         return "\n".join(parts)
+
+    def _build_cache_key(
+        self,
+        paths: list[Path],
+        default_media_type: str,
+        window_bounds: tuple[int, int] | None,
+        media_root: Path | None = None,
+    ) -> tuple[str, tuple[int, int] | None]:
+        base_key = self._canonical_cache_key(paths, media_root=media_root)
+        effective_window = (
+            _normalize_window_bounds(window_bounds)
+            if default_media_type == "video" and window_bounds is not None
+            else None
+        )
+        if effective_window is not None:
+            start_ms, end_ms = effective_window
+            return f"{base_key}@{start_ms}-{end_ms}ms", effective_window
+        return base_key, None
 
     def inspect_asset(
         self,
@@ -284,15 +405,25 @@ class MediaInspector:
         ad_copy: str | None = None,
         video_segments: list[dict[str, Any]] | None = None,
         case_id: str | None = None,
+        window_bounds: tuple[int, int] | None = None,
+        media_root: Path | None = None,
     ) -> dict[str, Any]:
-        """Inspect a media asset (JPG, MP4, or multi-image carousel) with persistent caching."""
-        paths = self._resolve_media_paths(media_path)
+        """Inspect a media asset (JPG, MP4, or multi-image carousel) with persistent caching.
+
+        When ``window_bounds`` is supplied as ``(start_ms, end_ms)`` for a video asset,
+        the inspection is cached separately under ``f"{rel_media_path}@{start_ms}-{end_ms}ms"``
+        and the multimodal prompt focuses on that exact played window. When ``window_bounds``
+        is ``None``, full-asset cache keys (e.g. ``"media/starbucks/foo.mp4"``) are used.
+        """
+        paths = self._resolve_media_paths(media_path, media_root=media_root)
         if not paths:
             return {
                 "ad_id": ad_id,
                 "media_path": str(media_path),
                 "cache_hit": False,
                 "error": "Empty media_path",
+                "window_bounds": None,
+                "window_label": "full",
                 "shots": [],
                 "segment_alignments": [],
             }
@@ -304,11 +435,27 @@ class MediaInspector:
                 "media_path": str(media_path),
                 "cache_hit": False,
                 "error": f"Media file(s) not found: {', '.join(missing)}",
+                "window_bounds": None,
+                "window_label": "full",
                 "shots": [],
                 "segment_alignments": [],
             }
 
-        cache_key = self._canonical_cache_key(paths)
+        is_carousel = len(paths) > 1
+        first_mime = _guess_mime_type(paths[0])
+        default_media_type = (
+            "carousel"
+            if is_carousel
+            else ("video" if first_mime.startswith("video/") else "image")
+        )
+
+        cache_key, effective_window = self._build_cache_key(
+            paths,
+            default_media_type=default_media_type,
+            window_bounds=window_bounds,
+            media_root=media_root,
+        )
+        window_label = _format_window_label(effective_window)
 
         with self._lock:
             cached_entry = self._cache.get(cache_key)
@@ -318,6 +465,8 @@ class MediaInspector:
                 result["cache_key"] = cache_key
                 result["cache_hit"] = True
                 result["error"] = None
+                result["window_bounds"] = list(effective_window) if effective_window else None
+                result["window_label"] = str(result.get("window_label") or window_label)
                 result["segment_alignments"] = (
                     align_shots_with_segments(result.get("shots", []), video_segments)
                     if video_segments
@@ -325,20 +474,37 @@ class MediaInspector:
                 )
                 return result
 
-        # Cache miss: build multimodal parts and invoke Gemini
-        is_carousel = len(paths) > 1
-        first_mime = _guess_mime_type(paths[0])
-        default_media_type = (
-            "carousel"
-            if is_carousel
-            else ("video" if first_mime.startswith("video/") else "image")
-        )
+        if self.client is None:
+            return {
+                "ad_id": ad_id,
+                "media_path": str(media_path),
+                "cache_key": cache_key,
+                "cache_hit": False,
+                "error": "Gemini client is disabled/unavailable",
+                "window_bounds": list(effective_window) if effective_window else None,
+                "window_label": window_label,
+                "shots": [],
+                "segment_alignments": [],
+            }
 
+        # Cache miss: build multimodal parts and invoke Gemini
         contents: list[Any] = []
         prompt_lines = [
             f"Asset identifier: {cache_key}",
             f"Media type hint: {default_media_type} ({len(paths)} file(s))",
         ]
+        if effective_window is not None:
+            w_start_ms, w_end_ms = effective_window
+            w_start_sec = w_start_ms / 1000.0
+            w_end_sec = w_end_ms / 1000.0
+            prompt_lines.append(
+                f"PLAYED WINDOW FOCUS: Specifically describe what appears in the exact played window "
+                f"{window_label} ({w_start_sec:.2f}s-{w_end_sec:.2f}s, "
+                f"{_format_range_label(w_start_sec, w_end_sec)}). "
+                "Detail the framing, camera angle, subject orientation (e.g., forward-facing vs "
+                "side-profile or product/app demo), exact product color/finish, item/cup counts, "
+                "verbatim on-screen text, badge/button text, CTA, and exact timestamps within this window."
+            )
         if ad_copy:
             prompt_lines.append(f"Companion ad copy (context only, do not confuse with on-screen OCR): {ad_copy}")
         if video_segments:
@@ -375,6 +541,9 @@ class MediaInspector:
         normalized = _normalize_inspection_payload(parsed, default_media_type=default_media_type)
         normalized["media_files"] = [p.name for p in paths]
         normalized["model_used"] = llm_resp.model
+        if effective_window is not None:
+            normalized["window_bounds"] = list(effective_window)
+            normalized["window_label"] = window_label
 
         with self._lock:
             self._cache[cache_key] = copy.deepcopy(normalized)
@@ -385,12 +554,133 @@ class MediaInspector:
         result["cache_key"] = cache_key
         result["cache_hit"] = False
         result["error"] = None
+        result["window_bounds"] = list(effective_window) if effective_window else None
+        result["window_label"] = window_label
         result["segment_alignments"] = (
             align_shots_with_segments(result.get("shots", []), video_segments)
             if video_segments
             else []
         )
         return result
+
+    def inspect_case_media(
+        self,
+        raw_evidence: dict[str, Any],
+        media_root: Path | None = None,
+        max_assets: int = 8,
+        case_id: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Generate a compact per-case visual dossier keyed by ad_id for prompt injection.
+
+        Scans ``raw_evidence["deliveries"]`` (campaign deliveries first), then ``peer_ads``
+        if capacity remains under ``max_assets``. For each unique ``ad_id`` with a non-empty
+        ``media_path``, computes the played window from ``video_segments`` (min
+        ``segment_start_ms`` to max ``segment_end_ms``) when present, calls ``inspect_asset``
+        (reusing cache with 0 API calls whenever already cached), and returns bounded entries.
+        Missing files or offline/disabled clients are handled gracefully without raising.
+        """
+        if not isinstance(raw_evidence, dict) or max_assets <= 0:
+            return {}
+
+        segments_by_delivery = raw_evidence.get("video_segments") or {}
+        if not isinstance(segments_by_delivery, dict):
+            segments_by_delivery = {}
+
+        # Collect ordered candidate ads: campaign deliveries first, then other deliveries, then peer ads.
+        raw_deliveries = [
+            d for d in (raw_evidence.get("deliveries") or []) if isinstance(d, dict)
+        ]
+        campaign_deliveries = [
+            d for d in raw_deliveries if str(d.get("ad_source") or "").lower() == "campaign"
+        ]
+        other_deliveries = [
+            d for d in raw_deliveries if str(d.get("ad_source") or "").lower() != "campaign"
+        ]
+        ordered_deliveries = campaign_deliveries + other_deliveries
+
+        ad_entries: dict[str, dict[str, Any]] = {}
+        ad_order: list[str] = []
+
+        for delivery in ordered_deliveries:
+            ad_id = str(delivery.get("ad_id") or "").strip()
+            if not ad_id:
+                continue
+            media_path = str(delivery.get("media_path") or "").strip()
+            if ad_id not in ad_entries:
+                ad_entries[ad_id] = {
+                    "media_path": media_path,
+                    "ad_copy": delivery.get("ad_copy"),
+                    "segments": [],
+                }
+                ad_order.append(ad_id)
+            elif not ad_entries[ad_id]["media_path"] and media_path:
+                ad_entries[ad_id]["media_path"] = media_path
+
+            delivery_id = delivery.get("delivery_id")
+            if delivery_id and delivery_id in segments_by_delivery:
+                ad_entries[ad_id]["segments"].extend(segments_by_delivery.get(delivery_id) or [])
+            if isinstance(delivery.get("video_segments"), list):
+                ad_entries[ad_id]["segments"].extend(delivery["video_segments"])
+
+        for peer in raw_evidence.get("peer_ads") or []:
+            if not isinstance(peer, dict):
+                continue
+            ad_id = str(peer.get("ad_id") or "").strip()
+            if not ad_id or ad_id in ad_entries:
+                continue
+            media_path = str(peer.get("media_path") or "").strip()
+            peer_segs: list[dict[str, Any]] = []
+            for pd in peer.get("deliveries") or []:
+                if not isinstance(pd, dict):
+                    continue
+                if isinstance(pd.get("video_segments"), list):
+                    peer_segs.extend(pd["video_segments"])
+                pd_id = pd.get("delivery_id")
+                if pd_id and pd_id in segments_by_delivery:
+                    peer_segs.extend(segments_by_delivery.get(pd_id) or [])
+            ad_entries[ad_id] = {
+                "media_path": media_path,
+                "ad_copy": peer.get("ad_copy"),
+                "segments": peer_segs,
+            }
+            ad_order.append(ad_id)
+
+        dossier: dict[str, dict[str, Any]] = {}
+        attempted = 0
+        for ad_id in ad_order:
+            if attempted >= max_assets:
+                break
+            entry = ad_entries[ad_id]
+            media_path = entry["media_path"]
+            if not media_path:
+                continue
+            attempted += 1
+            segs = entry["segments"]
+            window_bounds = _compute_window_bounds_from_segments(segs)
+            try:
+                res = self.inspect_asset(
+                    ad_id=ad_id,
+                    media_path=media_path,
+                    ad_copy=entry["ad_copy"],
+                    video_segments=segs or None,
+                    case_id=case_id,
+                    window_bounds=window_bounds,
+                    media_root=media_root,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping media inspection for %s: %s", ad_id, exc)
+                continue
+
+            if res.get("error"):
+                logger.warning("Media inspection unavailable for %s: %s", ad_id, res["error"])
+                continue
+
+            dossier[ad_id] = _compact_dossier_entry(
+                res,
+                default_window_label=_format_window_label(window_bounds),
+            )
+
+        return dossier
 
     def prewarm_all(self, ads_db_path: Path, media_root: Path) -> dict[str, Any]:
         """Inspect and cache every unique media asset referenced in ads.sqlite."""

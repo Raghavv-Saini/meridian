@@ -563,3 +563,357 @@ class TestMediaInspector:
         assert aligned[0]["cta_clicks_per_100_playbacks"] is None
         assert aligned[0]["retention_pct"] is None
         assert len(aligned[0]["overlapping_shots"]) == 1
+
+    def test_video_window_keyed_caching_and_prompt_focus(self, tmp_path: Path) -> None:
+        vid_path = tmp_path / "dataset" / "media" / "starbucks" / "foo.mp4"
+        vid_path.parent.mkdir(parents=True)
+        vid_path.write_bytes(b"\x00\x00\x00\x18ftypmp42FAKEVIDEO")
+
+        win1_payload = {
+            "media_type": "video",
+            "detected_language": "English",
+            "summary": "Forward-facing barista holds two iced latte cups.",
+            "visual_inventory": ["2 iced latte cups", "forward-facing barista"],
+            "on_screen_text": ["Summer Sips"],
+            "cta_elements": [],
+            "brand_elements": ["Starbucks logo"],
+            "duration_sec": 36.0,
+            "shots": [
+                {
+                    "start_sec": 0.4,
+                    "end_sec": 4.4,
+                    "timestamp_label": "00:00-00:04",
+                    "visual": "Medium forward-facing shot of barista holding 2 green-straw cups.",
+                    "on_screen_text": "Summer Sips",
+                    "audio_or_narration": "Cool down today.",
+                    "cta_moment": False,
+                }
+            ],
+        }
+        win2_payload = {
+            "media_type": "video",
+            "detected_language": "English",
+            "summary": "Side-profile hands-only smartphone app order demo with Order Now button.",
+            "visual_inventory": ["side-profile hand", "matte black smartphone", "Order Now button"],
+            "on_screen_text": ["Order Now", "20% Off"],
+            "cta_elements": ["Order Now button"],
+            "brand_elements": ["Starbucks App"],
+            "duration_sec": 36.0,
+            "shots": [
+                {
+                    "start_sec": 31.7,
+                    "end_sec": 35.8,
+                    "timestamp_label": "00:32-00:36",
+                    "visual": "Side-profile close-up of hand tapping Order Now in mobile app demo.",
+                    "on_screen_text": "Order Now",
+                    "audio_or_narration": "Tap to order ahead.",
+                    "cta_moment": True,
+                }
+            ],
+        }
+        fake = FakeGenAIClient([
+            _make_fake_response(json.dumps(win1_payload), prompt_tokens=500, output_tokens=150),
+            _make_fake_response(json.dumps(win2_payload), prompt_tokens=500, output_tokens=150),
+        ])
+        cfg = _test_config(tmp_path)
+        client = GeminiClient(cfg, client=fake, sleep_fn=lambda _: None)
+        cache_path = tmp_path / "media_atlas.json"
+        inspector = MediaInspector(client=client, cache_path=cache_path)
+
+        # Window 1: 0.4s-4.4s -> cache miss (1 API call)
+        res_w1 = inspector.inspect_asset("ad_early", vid_path, window_bounds=(400, 4400))
+        assert res_w1["cache_hit"] is False
+        assert res_w1["cache_key"] == "media/starbucks/foo.mp4@400-4400ms"
+        assert res_w1["window_label"] == "0.4s-4.4s"
+        assert res_w1["window_bounds"] == [400, 4400]
+        assert "Forward-facing" in res_w1["summary"]
+        assert len(fake.models.calls) == 1
+        prompt1 = fake.models.calls[0]["contents"][0]
+        assert "0.4s-4.4s" in prompt1
+        assert "forward-facing" in prompt1.lower()
+
+        # Window 2 on SAME MP4: 31.7s-35.8s -> separate cache miss (2nd API call)
+        res_w2 = inspector.inspect_asset("ad_late", vid_path, window_bounds=(31700, 35800))
+        assert res_w2["cache_hit"] is False
+        assert res_w2["cache_key"] == "media/starbucks/foo.mp4@31700-35800ms"
+        assert res_w2["window_label"] == "31.7s-35.8s"
+        assert res_w2["window_bounds"] == [31700, 35800]
+        assert "Side-profile" in res_w2["summary"]
+        assert len(fake.models.calls) == 2
+        prompt2 = fake.models.calls[1]["contents"][0]
+        assert "31.7s-35.8s" in prompt2
+
+        # Re-querying both windows on a fresh inspector reloaded from disk -> 0 extra API calls
+        inspector2 = MediaInspector(client=client, cache_path=cache_path)
+        hit_w1 = inspector2.inspect_asset("ad_early_2", vid_path, window_bounds=(400, 4400))
+        hit_w2 = inspector2.inspect_asset("ad_late_2", vid_path, window_bounds=(31700, 35800))
+        assert hit_w1["cache_hit"] is True
+        assert hit_w1["summary"] == res_w1["summary"]
+        assert hit_w1["window_label"] == "0.4s-4.4s"
+        assert hit_w2["cache_hit"] is True
+        assert hit_w2["summary"] == res_w2["summary"]
+        assert hit_w2["window_label"] == "31.7s-35.8s"
+        assert len(fake.models.calls) == 2
+
+        # Verify persisted atlas JSON has both distinct keys
+        persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert "media/starbucks/foo.mp4@400-4400ms" in persisted
+        assert "media/starbucks/foo.mp4@31700-35800ms" in persisted
+
+    def test_backward_compatible_full_asset_cache_key_coexists_with_windows(self, tmp_path: Path) -> None:
+        vid_path = tmp_path / "dataset" / "media" / "starbucks" / "legacy.mp4"
+        vid_path.parent.mkdir(parents=True)
+        vid_path.write_bytes(b"\x00\x00\x00\x18ftypmp42LEGACY")
+
+        # Pre-populate legacy media_atlas.json entry without window_bounds/window_label
+        cache_path = tmp_path / "media_atlas.json"
+        legacy_atlas = {
+            "media/starbucks/legacy.mp4": {
+                "media_type": "video",
+                "detected_language": "English",
+                "summary": "Legacy full-video inspection from existing media_atlas.json.",
+                "visual_inventory": ["iced coffee cup"],
+                "on_screen_text": ["Try Today"],
+                "cta_elements": ["Try Today"],
+                "brand_elements": ["Starbucks"],
+                "duration_sec": 15.0,
+                "shots": [],
+                "media_files": ["legacy.mp4"],
+                "model_used": "gemini-2.5-flash",
+            }
+        }
+        cache_path.write_text(json.dumps(legacy_atlas), encoding="utf-8")
+
+        win_payload = {
+            "media_type": "video",
+            "detected_language": "English",
+            "summary": "Window-specific inspection for 2.0s-6.0s.",
+            "visual_inventory": ["close-up cup"],
+            "on_screen_text": ["20% OFF"],
+            "cta_elements": ["Claim Offer"],
+            "brand_elements": ["Starbucks"],
+            "duration_sec": 15.0,
+            "shots": [],
+        }
+        fake = FakeGenAIClient([_make_fake_response(json.dumps(win_payload))])
+        cfg = _test_config(tmp_path)
+        client = GeminiClient(cfg, client=fake, sleep_fn=lambda _: None)
+        inspector = MediaInspector(client=client, cache_path=cache_path)
+
+        # Full-asset lookup hits legacy key with 0 API calls
+        full_res = inspector.inspect_asset("ad_legacy", "media/starbucks/legacy.mp4")
+        assert full_res["cache_hit"] is True
+        assert full_res["cache_key"] == "media/starbucks/legacy.mp4"
+        assert full_res["window_label"] == "full"
+        assert full_res["window_bounds"] is None
+        assert "Legacy full-video" in full_res["summary"]
+        assert len(fake.models.calls) == 0
+
+        # Windowed lookup on the same file caches under its own key without overwriting legacy key
+        win_res = inspector.inspect_asset(
+            "ad_win", "media/starbucks/legacy.mp4", window_bounds=(2000, 6000)
+        )
+        assert win_res["cache_hit"] is False
+        assert win_res["cache_key"] == "media/starbucks/legacy.mp4@2000-6000ms"
+        assert win_res["window_label"] == "2.0s-6.0s"
+        assert len(fake.models.calls) == 1
+
+        # Legacy key is still intact
+        persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert "media/starbucks/legacy.mp4" in persisted
+        assert "media/starbucks/legacy.mp4@2000-6000ms" in persisted
+
+    def test_inspect_case_media_dossier_and_cache_reuse(self, tmp_path: Path) -> None:
+        dataset_dir = tmp_path / "dataset"
+        media_dir = dataset_dir / "media" / "starbucks"
+        media_dir.mkdir(parents=True)
+        (media_dir / "hero.jpg").write_bytes(b"\xff\xd8\xff\xe0HERO")
+        (media_dir / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42CLIP")
+        (media_dir / "peer.jpg").write_bytes(b"\xff\xd8\xff\xe0PEER")
+
+        img_payload = {
+            "media_type": "image",
+            "detected_language": "English",
+            "summary": "Two matte ceramic cups on wooden table with Order Now badge.",
+            "visual_inventory": ["2 matte ceramic cups", "wooden table"],
+            "on_screen_text": ["Order Now", "Limited Time"],
+            "cta_elements": ["Order Now badge"],
+            "brand_elements": ["Starbucks"],
+            "duration_sec": None,
+            "shots": [],
+        }
+        vid_payload = {
+            "media_type": "video",
+            "detected_language": "English",
+            "summary": "Overhead shot of iced latte pour followed by Tap to Order CTA.",
+            "visual_inventory": ["1 iced latte cup", "overhead camera angle"],
+            "on_screen_text": ["Tap to Order"],
+            "cta_elements": ["Tap to Order"],
+            "brand_elements": ["Starbucks"],
+            "duration_sec": 12.0,
+            "shots": [
+                {
+                    "start_sec": 1.0,
+                    "end_sec": 5.5,
+                    "timestamp_label": "00:01-00:06",
+                    "visual": "Overhead close-up of iced latte pour.",
+                    "on_screen_text": "Tap to Order",
+                    "audio_or_narration": "Refresh now.",
+                    "cta_moment": True,
+                }
+            ],
+        }
+        peer_payload = {
+            "media_type": "image",
+            "detected_language": "Spanish",
+            "summary": "Competitor cold brew bottle on marble counter.",
+            "visual_inventory": ["cold brew bottle"],
+            "on_screen_text": ["Compra Hoy"],
+            "cta_elements": ["Compra Hoy"],
+            "brand_elements": ["PeerBrand"],
+            "duration_sec": None,
+            "shots": [],
+        }
+        fake = FakeGenAIClient([
+            _make_fake_response(json.dumps(vid_payload)),
+            _make_fake_response(json.dumps(img_payload)),
+            _make_fake_response(json.dumps(peer_payload)),
+        ])
+        cfg = _test_config(tmp_path)
+        client = GeminiClient(cfg, client=fake, sleep_fn=lambda _: None)
+        cache_path = tmp_path / "atlas.json"
+        inspector = MediaInspector(client=client, cache_path=cache_path)
+
+        raw_evidence = {
+            "deliveries": [
+                {
+                    "delivery_id": "del_vid_1",
+                    "ad_id": "ad_vid",
+                    "ad_source": "campaign",
+                    "media_path": "media/starbucks/clip.mp4",
+                    "ad_copy": "Try iced latte",
+                },
+                {
+                    "delivery_id": "del_vid_2",
+                    "ad_id": "ad_vid",
+                    "ad_source": "campaign",
+                    "media_path": "media/starbucks/clip.mp4",
+                    "ad_copy": "Try iced latte",
+                },
+                {
+                    "delivery_id": "del_img_1",
+                    "ad_id": "ad_img",
+                    "ad_source": "campaign",
+                    "media_path": "media/starbucks/hero.jpg",
+                    "ad_copy": "Two cups special",
+                },
+            ],
+            "video_segments": {
+                "del_vid_1": [
+                    {"segment_start_ms": 1000, "segment_end_ms": 3000},
+                ],
+                "del_vid_2": [
+                    {"segment_start_ms": 3000, "segment_end_ms": 5500},
+                ],
+            },
+            "peer_ads": [
+                {
+                    "ad_id": "ad_peer",
+                    "media_path": "media/starbucks/peer.jpg",
+                    "ad_copy": "Compra hoy",
+                    "deliveries": [],
+                }
+            ],
+        }
+
+        dossier = inspector.inspect_case_media(raw_evidence, media_root=dataset_dir, max_assets=8)
+        assert list(dossier.keys()) == ["ad_vid", "ad_img", "ad_peer"]
+        assert len(fake.models.calls) == 3
+
+        # Video ad uses min(segment_start_ms)=1000 to max(segment_end_ms)=5500
+        assert dossier["ad_vid"]["window_label"] == "1.0s-5.5s"
+        assert dossier["ad_vid"]["detected_language"] == "English"
+        assert "Overhead shot" in dossier["ad_vid"]["visual_summary"]
+        assert dossier["ad_vid"]["on_screen_text"] == ["Tap to Order"]
+        assert dossier["ad_vid"]["cta_elements"] == ["Tap to Order"]
+        assert len(dossier["ad_vid"]["shots"]) == 1
+        assert dossier["ad_vid"]["shots"][0]["cta_moment"] is True
+
+        # Static image uses full asset
+        assert dossier["ad_img"]["window_label"] == "full"
+        assert dossier["ad_img"]["on_screen_text"] == ["Order Now", "Limited Time"]
+        assert dossier["ad_img"]["shots"] == []
+
+        # Second call hits cache with 0 extra API calls
+        dossier2 = inspector.inspect_case_media(raw_evidence, media_root=dataset_dir, max_assets=8)
+        assert dossier2 == dossier
+        assert len(fake.models.calls) == 3
+
+        # Respects max_assets cap (campaign deliveries come first)
+        dossier_capped = inspector.inspect_case_media(raw_evidence, media_root=dataset_dir, max_assets=2)
+        assert list(dossier_capped.keys()) == ["ad_vid", "ad_img"]
+
+    def test_inspect_case_media_handles_missing_files_and_offline_client(self, tmp_path: Path) -> None:
+        dataset_dir = tmp_path / "dataset"
+        media_dir = dataset_dir / "media" / "demo"
+        media_dir.mkdir(parents=True)
+        (media_dir / "cached.jpg").write_bytes(b"\xff\xd8\xff\xe0CACHED")
+        (media_dir / "uncached.jpg").write_bytes(b"\xff\xd8\xff\xe0UNCACHED")
+
+        cache_path = tmp_path / "atlas.json"
+        cache_path.write_text(
+            json.dumps({
+                "media/demo/cached.jpg": {
+                    "media_type": "image",
+                    "detected_language": "English",
+                    "summary": "Pre-cached hero image.",
+                    "visual_inventory": ["hero product"],
+                    "on_screen_text": ["Buy Now"],
+                    "cta_elements": ["Buy Now"],
+                    "brand_elements": ["Demo"],
+                    "duration_sec": None,
+                    "shots": [],
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        raw_evidence = {
+            "deliveries": [
+                {
+                    "delivery_id": "d1",
+                    "ad_id": "ad_cached",
+                    "ad_source": "campaign",
+                    "media_path": "media/demo/cached.jpg",
+                },
+                {
+                    "delivery_id": "d2",
+                    "ad_id": "ad_missing",
+                    "ad_source": "campaign",
+                    "media_path": "media/demo/does_not_exist.jpg",
+                },
+                {
+                    "delivery_id": "d3",
+                    "ad_id": "ad_uncached",
+                    "ad_source": "campaign",
+                    "media_path": "media/demo/uncached.jpg",
+                },
+            ],
+            "video_segments": {},
+        }
+
+        # 1) Disabled client (client=None): serves cached entry, skips missing & uncached without raising
+        disabled_inspector = MediaInspector(client=None, cache_path=cache_path)
+        dossier_disabled = disabled_inspector.inspect_case_media(raw_evidence, media_root=dataset_dir)
+        assert list(dossier_disabled.keys()) == ["ad_cached"]
+        assert dossier_disabled["ad_cached"]["visual_summary"] == "Pre-cached hero image."
+        assert dossier_disabled["ad_cached"]["window_label"] == "full"
+
+        # 2) Offline/failing client (raises API error on uncached): serves cached entry, skips failure without raising
+        failing_fake = FakeGenAIClient([FakeAPIError(503, "OFFLINE")])
+        cfg = _test_config(tmp_path, max_api_retries=0)
+        failing_client = GeminiClient(cfg, client=failing_fake, sleep_fn=lambda _: None)
+        offline_inspector = MediaInspector(client=failing_client, cache_path=cache_path)
+        dossier_offline = offline_inspector.inspect_case_media(raw_evidence, media_root=dataset_dir)
+        assert list(dossier_offline.keys()) == ["ad_cached"]
+        assert dossier_offline["ad_cached"]["visual_summary"] == "Pre-cached hero image."

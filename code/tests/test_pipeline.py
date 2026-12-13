@@ -16,17 +16,24 @@ if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
 from accountant import compute_decision_metrics, solve_allocation  # noqa: E402
-from agent import CampaignAgent  # noqa: E402
+from agent import (  # noqa: E402
+    CampaignAgent,
+    _normalize_comparison,
+    build_case_checklist,
+    parse_explicit_test_pricing,
+)
 from calibrate import run_full  # noqa: E402
 from config import MODEL_PRICING_USD_PER_1M, REPO_ROOT, Config, estimate_cost_usd  # noqa: E402
 from db_loader import EvidenceStore  # noqa: E402
 from llm_client import GeminiClient  # noqa: E402
 from main import main as cli_main  # noqa: E402
 from main import run_pipeline  # noqa: E402
+from router import is_visually_gated_case  # noqa: E402
 from schemas import OUTPUT_CSV_COLUMNS, AgentTrace, CasePlan  # noqa: E402
 
 DATASET_DIR = REPO_ROOT / "dataset"
 SAMPLE_CSV = DATASET_DIR / "sample_marketing_requests.csv"
+MARKETING_CSV = DATASET_DIR / "marketing_requests.csv"
 
 
 # ---------------------------------------------------------------------------
@@ -1046,3 +1053,419 @@ def test_p1_5_baseline_allocation_restored_without_tool_override(tmp_path: Path)
 def test_p2_7_gemini_38_flash_pricing() -> None:
     assert MODEL_PRICING_USD_PER_1M["gemini-3.8-flash"] == (0.75, 3.75)
     assert estimate_cost_usd("gemini-3.8-flash", 1_000_000, 1_000_000) == 4.5
+
+
+# ---------------------------------------------------------------------------
+# Hard-case upgrades: served-creative auto-injection, A/B locking, pricing, checklist repair
+# ---------------------------------------------------------------------------
+
+
+def _load_marketing_request(case_id: str) -> dict[str, Any]:
+    reqs = EvidenceStore.load_requests(MARKETING_CSV)
+    for r in reqs:
+        if r["case_id"] == case_id:
+            return r
+    raise KeyError(case_id)
+
+
+def test_visually_gated_case_auto_injects_inspected_creatives_and_excludes_disqualified_ad(
+    tmp_path: Path,
+) -> None:
+    cfg = _test_config(tmp_path)
+    store = EvidenceStore(DATASET_DIR)
+    req_78 = _load_marketing_request("case_78")
+    raw_78 = store.get_case_raw_evidence(req_78)
+    req_02 = _load_sample_request("case_02")
+    raw_02 = store.get_case_raw_evidence(req_02)
+
+    assert is_visually_gated_case(req_78, raw_78) is True
+    assert is_visually_gated_case(req_02, raw_02) is False
+
+    # Case 78 baseline funds ad_219 (black shoe) at $125; ad_limits requires white SKU -> exclude ad_219, fund ad_218.
+    class CaseMediaStubInspector:
+        def __init__(self) -> None:
+            self.case_media_calls = 0
+
+        def inspect_case_media(self, raw_evidence: dict[str, Any], case_id: str | None = None) -> dict[str, Any]:
+            self.case_media_calls += 1
+            return {
+                "ad_219": {
+                    "media_type": "image",
+                    "visual_summary": "All-black Air Monarch IV shoe on turf.",
+                    "visual_inventory": ["black leather upper", "black Swoosh"],
+                },
+                "ad_218": {
+                    "media_type": "image",
+                    "visual_summary": "White Air Monarch IV shoe with light upper and contrasting Swoosh.",
+                    "visual_inventory": ["light white upper", "contrasting dark Swoosh"],
+                },
+            }
+
+    metrics_78 = compute_decision_metrics(req_78, raw_78)
+    excl_alloc = solve_allocation(req_78, metrics_78, raw_78, exclude_ads=["ad_219"])
+    assert [(a["ad_variant_id"], a["scope"]["scope_id"], a["allocation_usd"]) for a in excl_alloc["allocations"]] == [
+        ("ad_218", "scope_1104", 125)
+    ]
+
+    valid_78_payload = {
+        "allocations": excl_alloc["allocations"],
+        "unallocated_budget_usd": excl_alloc["unallocated_budget_usd"],
+        "creative_recommendations": [
+            {
+                "ad_variant_id": "ad_218",
+                "element": "SKU presentation",
+                "proposed_change": "Keep white SKU still with light upper and contrasting Swoosh; test earlier size cue.",
+                "reference": "white Air Monarch IV still with contrasting Swoosh",
+                "source_id": "ad-limit_928",
+            }
+        ],
+        "comparisons": [
+            {
+                "status": "analyzed",
+                "comparison_id": "ab-test_78",
+                "arms": ["arm_01", "arm_02"],
+                "varied": ["shoe colorway and size cue"],
+                "held_fixed": ["California audience", "placement", "CTA"],
+                "finding": "arm_01 and arm_02 evaluated under white-SKU trafficking rule.",
+            },
+            {
+                "status": "proposed",
+                "comparison_id": None,
+                "arms": ["current ad_218 cue", "earlier size cue on white SKU"],
+                "varied": ["size cue timing"],
+                "held_fixed": ["white SKU still", "California audience", "Shop Now CTA"],
+                "decision_rule": "Switch if CPA drops with return rate <= 10%.",
+            },
+        ],
+        "evidence_refs": [
+            {"source_id": "case_78", "detail": "California Air Monarch IV request."},
+            {"source_id": "ad-limit_928", "detail": "White SKU trafficking handoff."},
+        ],
+        "rationale": "Excluded ad_219 (black shoe) via solve_allocation_tool and funded approved white-SKU ad_218.",
+    }
+
+    fake_sdk = FakeGenAIClient([
+        _make_fake_response(
+            text="",
+            function_calls=[{"name": "solve_allocation_tool", "args": {"exclude_ads": ["ad_219"]}}],
+        ),
+        _make_fake_response(json.dumps(valid_78_payload)),
+    ])
+    inspector = CaseMediaStubInspector()
+    client = GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None)
+    agent = CampaignAgent(cfg, store, client, media_inspector=inspector)
+
+    plan, trace = agent.solve_case(req_78)
+
+    assert inspector.case_media_calls == 1
+    first_prompt = _prompt_text(fake_sdk.models.calls[0]["contents"])
+    assert '"inspected_creatives"' in first_prompt
+    assert "All-black Air Monarch IV shoe" in first_prompt
+    assert "solve_allocation_tool(exclude_ads=[...])" in first_prompt
+    assert [(a.ad_variant_id, a.scope.scope_id, a.allocation_usd) for a in plan.allocations] == [
+        ("ad_218", "scope_1104", 125.0)
+    ]
+    assert trace.verification.passed is True
+
+    # Also verify graceful fallback to inspect_asset when inspect_case_media doesn't exist
+    stub_inspector = StubMediaInspector()
+    fake_fallback_sdk = FakeGenAIClient([
+        _make_fake_response(
+            text="",
+            function_calls=[{"name": "solve_allocation_tool", "args": {"exclude_ads": ["ad_219"]}}],
+        ),
+        _make_fake_response(json.dumps(valid_78_payload)),
+    ])
+    fallback_agent = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_fallback_sdk, sleep_fn=lambda _: None), stub_inspector
+    )
+    fallback_plan, fallback_trace = fallback_agent.solve_case(req_78)
+    assert len(stub_inspector.inspect_calls) >= 2
+    assert '"inspected_creatives"' in _prompt_text(fake_fallback_sdk.models.calls[0]["contents"])
+    assert fallback_trace.verification.passed is True
+    assert fallback_plan.allocations[0].ad_variant_id == "ad_218"
+    store.close()
+
+
+def test_analyzed_ab_arm_id_locking_and_preservation(tmp_path: Path) -> None:
+    cfg = _test_config(tmp_path, escalation_mode="fast_only")
+    store = EvidenceStore(DATASET_DIR)
+    req = _load_sample_request("case_01")
+    raw = store.get_case_raw_evidence(req)
+
+    # Direct helper test: invented arm names and null comparison_id are locked to ab_tests
+    locked = _normalize_comparison(
+        {
+            "status": "analyzed",
+            "comparison_id": None,
+            "arms": ["Video ad_13", "Text-only ad_12"],
+            "varied": ["format"],
+            "held_fixed": ["audience"],
+            "finding": "Text passed uninstall limit.",
+        },
+        ab_tests=raw["ab_tests"],
+    )
+    assert locked["comparison_id"] == "ab-test_01"
+    assert locked["arms"] == ["arm_01", "arm_02"]
+
+    # End-to-end solve_case with invented arms in model JSON -> locked and passes verifier
+    invented_payload = _valid_plan_dict_for_request(
+        store,
+        req,
+        comparisons=[
+            {
+                "status": "analyzed",
+                "comparison_id": "ab_test_01",
+                "arms": ["Seattle Video", "Seattle Text"],
+                "varied": ["video vs text"],
+                "held_fixed": ["audience", "placement"],
+                "finding": "Text passed uninstall limit; video failed.",
+            },
+            {
+                "status": "proposed",
+                "comparison_id": None,
+                "arms": ["current opening", "phone shot first"],
+                "varied": ["opening scene"],
+                "held_fixed": ["Seattle audience", "copy", "offer"],
+                "decision_rule": "Switch if CPA improves with uninstalls <= 10%.",
+            },
+        ],
+    )
+    fake_sdk = FakeGenAIClient([_make_fake_response(json.dumps(invented_payload))])
+    agent = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None), StubMediaInspector()
+    )
+    plan, trace = agent.solve_case(req)
+
+    analyzed = [c for c in plan.comparisons if c.status == "analyzed"]
+    assert len(analyzed) == 1
+    assert analyzed[0].comparison_id == "ab-test_01"
+    assert analyzed[0].arms == ["arm_01", "arm_02"]
+    assert trace.verification.passed is True
+
+    # Also verify omitted analyzed entry is restored from cutoff-visible ab_tests
+    omitted_payload = _valid_plan_dict_for_request(
+        store,
+        req,
+        comparisons=[
+            {
+                "status": "proposed",
+                "comparison_id": None,
+                "arms": ["current opening", "phone shot first"],
+                "varied": ["opening scene"],
+                "held_fixed": ["Seattle audience", "copy", "offer"],
+                "decision_rule": "Switch if CPA improves.",
+            }
+        ],
+    )
+    fake_sdk2 = FakeGenAIClient([_make_fake_response(json.dumps(omitted_payload))])
+    agent2 = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_sdk2, sleep_fn=lambda _: None), StubMediaInspector()
+    )
+    plan2, trace2 = agent2.solve_case(req)
+    analyzed2 = [c for c in plan2.comparisons if c.status == "analyzed"]
+    assert len(analyzed2) == 1
+    assert analyzed2[0].comparison_id == "ab-test_01"
+    assert analyzed2[0].arms == ["arm_01", "arm_02"]
+    assert trace2.verification.passed is True
+    store.close()
+
+
+def test_deterministic_proposed_test_cost_binding_case_121_pattern(tmp_path: Path) -> None:
+    cfg = _test_config(tmp_path)
+    store = EvidenceStore(DATASET_DIR)
+    req_121 = _load_marketing_request("case_121")
+    raw_121 = store.get_case_raw_evidence(req_121)
+
+    parsed_121 = parse_explicit_test_pricing(req_121, raw_121)
+    assert parsed_121 == {
+        "arm_media_usd": 27.0,
+        "setup_fee_usd": 6.0,
+        "num_arms": 2,
+        "estimated_cost_usd": 60.0,
+    }
+    # Warning-only legacy phrase must remain unbound so verifier warning tests stay unchanged
+    assert parse_explicit_test_pricing({"question": "Each test arm costs $25. Can we run a 2-arm test?"}, {}) is None
+
+    # Model omits estimated_cost_usd & fits_budget on proposed test -> deterministically bound (2*$27+$6=$60 vs $62)
+    alloc_121 = solve_allocation(req_121, compute_decision_metrics(req_121, raw_121), raw_121)
+    assert alloc_121["unallocated_budget_usd"] == 62
+
+    omitted_cost_payload = {
+        "allocations": alloc_121["allocations"],
+        "unallocated_budget_usd": alloc_121["unallocated_budget_usd"],
+        "creative_recommendations": [
+            {
+                "ad_variant_id": "ad_92",
+                "element": "size cue placement",
+                "proposed_change": "Move the Air Monarch IV size cue to the first line.",
+                "reference": "Check available Air Monarch IV sizes before ordering",
+                "source_id": "ad_92",
+            }
+        ],
+        "comparisons": [
+            {
+                "status": "proposed",
+                "comparison_id": None,
+                "arms": ["current ad_92 copy", "earlier size cue"],
+                "varied": ["size cue position"],
+                "held_fixed": ["California audience", "image", "Shop Now CTA"],
+                "decision_rule": "Switch if retained-order CPA improves with return rate <= 10%.",
+            }
+        ],
+        "evidence_refs": [{"source_id": "case_121", "detail": "Request budget and test floor."}],
+        "rationale": "Funded rollout caps ($52 + $70 = $122), leaving $62 for the $60 test ($2 headroom).",
+    }
+
+    fake_sdk = FakeGenAIClient([_make_fake_response(json.dumps(omitted_cost_payload))])
+    agent = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_sdk, sleep_fn=lambda _: None), StubMediaInspector()
+    )
+    plan, trace = agent.solve_case(req_121)
+
+    assert trace.attempts == 1
+    assert trace.verification.passed is True
+    assert len(plan.comparisons) == 1
+    comp = plan.comparisons[0]
+    assert comp.estimated_cost_usd == 60.0
+    assert comp.available_for_test_usd == 62.0
+    assert comp.fits_budget is True
+
+    # Arithmetic mismatch from model (e.g., $33 = 27+6 forgetting 2 arms, fits_budget=False) is repaired deterministically
+    mismatch_payload = json.loads(json.dumps(omitted_cost_payload))
+    mismatch_payload["comparisons"][0]["estimated_cost_usd"] = 33.0
+    mismatch_payload["comparisons"][0]["available_for_test_usd"] = 10.0
+    mismatch_payload["comparisons"][0]["fits_budget"] = False
+
+    fake_sdk_mm = FakeGenAIClient([_make_fake_response(json.dumps(mismatch_payload))])
+    agent_mm = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_sdk_mm, sleep_fn=lambda _: None), StubMediaInspector()
+    )
+    plan_mm, trace_mm = agent_mm.solve_case(req_121)
+
+    assert trace_mm.attempts == 1
+    assert plan_mm.comparisons[0].estimated_cost_usd == 60.0
+    assert plan_mm.comparisons[0].available_for_test_usd == 62.0
+    assert plan_mm.comparisons[0].fits_budget is True
+    assert trace_mm.verification.passed is True
+
+    # Also test active ad_limits.reason pricing (case_50: $22/arm + $6 readout setup = $50)
+    req_50 = _load_marketing_request("case_50")
+    raw_50 = store.get_case_raw_evidence(req_50)
+    assert parse_explicit_test_pricing(req_50, raw_50) == {
+        "arm_media_usd": 22.0,
+        "setup_fee_usd": 6.0,
+        "num_arms": 2,
+        "estimated_cost_usd": 50.0,
+    }
+    store.close()
+
+
+def test_targeted_checklist_repair_names_only_missing_items_and_respects_max_retries(
+    tmp_path: Path,
+) -> None:
+    cfg = _test_config(tmp_path, max_repair_retries=2)
+    store = EvidenceStore(DATASET_DIR)
+
+    # 1) case_01: attempt 1 passes hard_errors & includes comparisons, but omits creative_recommendations
+    req_01 = _load_sample_request("case_01")
+    checklist_01 = build_case_checklist(req_01)
+    assert checklist_01["needs_creative_rec"] is True
+    assert checklist_01["needs_proposed_comparison"] is True
+    assert checklist_01["needs_test_pricing"] is False
+    assert checklist_01["needs_visual_approval"] is False
+
+    attempt1_missing_cr = _valid_plan_dict_for_request(store, req_01, creative_recommendations=[])
+    attempt2_fixed_cr = _valid_plan_dict_for_request(store, req_01)
+
+    fake_sdk_1 = FakeGenAIClient([
+        _make_fake_response(json.dumps(attempt1_missing_cr)),
+        _make_fake_response(json.dumps(attempt2_fixed_cr)),
+    ])
+    agent_1 = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_sdk_1, sleep_fn=lambda _: None), StubMediaInspector()
+    )
+    plan_1, trace_1 = agent_1.solve_case(req_01)
+
+    assert len(fake_sdk_1.models.calls) == 2
+    assert fake_sdk_1.models.calls[0]["model"] == cfg.fast_model
+    assert fake_sdk_1.models.calls[1]["model"] == cfg.strong_model
+    repair_prompt_1 = _prompt_text(fake_sdk_1.models.calls[1]["contents"])
+    assert "TARGETED CHECKLIST REPAIR" in repair_prompt_1
+    assert "[needs_creative_rec]" in repair_prompt_1
+    assert "[needs_proposed_comparison]" not in repair_prompt_1
+    assert "[needs_test_pricing]" not in repair_prompt_1
+    assert "[needs_visual_approval]" not in repair_prompt_1
+    assert trace_1.attempts == 2
+    assert trace_1.escalated is True
+    assert len(plan_1.creative_recommendations) == 1
+    assert trace_1.verification.passed is True
+
+    # 2) case_121: attempt 1 includes creative_recommendations, but omits proposed comparison -> targeted repair
+    req_121 = _load_marketing_request("case_121")
+    raw_121 = store.get_case_raw_evidence(req_121)
+    alloc_121 = solve_allocation(req_121, compute_decision_metrics(req_121, raw_121), raw_121)
+
+    attempt1_missing_cmp = {
+        "allocations": alloc_121["allocations"],
+        "unallocated_budget_usd": alloc_121["unallocated_budget_usd"],
+        "creative_recommendations": [
+            {
+                "ad_variant_id": "ad_92",
+                "element": "size cue",
+                "proposed_change": "Surface size cue in headline.",
+                "reference": "Check available Air Monarch IV sizes",
+                "source_id": "ad_92",
+            }
+        ],
+        "comparisons": [],
+        "evidence_refs": [{"source_id": "case_121", "detail": "Request details."}],
+        "rationale": "Funded approved rollout placements.",
+    }
+    attempt2_with_cmp = dict(attempt1_missing_cmp)
+    attempt2_with_cmp["comparisons"] = [
+        {
+            "status": "proposed",
+            "comparison_id": None,
+            "arms": ["current ad_92 copy", "earlier size cue"],
+            "varied": ["size cue timing"],
+            "held_fixed": ["California audience", "image", "Shop Now CTA"],
+            "decision_rule": "Switch if CPA drops with return rate <= 10%.",
+        }
+    ]
+
+    fake_sdk_2 = FakeGenAIClient([
+        _make_fake_response(json.dumps(attempt1_missing_cmp)),
+        _make_fake_response(json.dumps(attempt2_with_cmp)),
+    ])
+    agent_2 = CampaignAgent(
+        cfg, store, GeminiClient(cfg, client=fake_sdk_2, sleep_fn=lambda _: None), StubMediaInspector()
+    )
+    plan_2, trace_2 = agent_2.solve_case(req_121)
+
+    assert len(fake_sdk_2.models.calls) == 2
+    repair_prompt_2 = _prompt_text(fake_sdk_2.models.calls[1]["contents"])
+    assert "[needs_proposed_comparison]" in repair_prompt_2
+    assert "[needs_test_pricing]" in repair_prompt_2
+    assert "[needs_creative_rec]" not in repair_prompt_2
+    assert "[needs_visual_approval]" not in repair_prompt_2
+    assert len(plan_2.comparisons) == 1
+    assert plan_2.comparisons[0].estimated_cost_usd == 60.0
+    assert plan_2.comparisons[0].available_for_test_usd == 62.0
+    assert plan_2.comparisons[0].fits_budget is True
+    assert trace_2.attempts == 2
+
+    # 3) Respects max_repair_retries=0 (no checklist repair call)
+    cfg_no_repair = _test_config(tmp_path, max_repair_retries=0)
+    fake_sdk_3 = FakeGenAIClient([_make_fake_response(json.dumps(attempt1_missing_cr))])
+    agent_3 = CampaignAgent(
+        cfg_no_repair,
+        store,
+        GeminiClient(cfg_no_repair, client=fake_sdk_3, sleep_fn=lambda _: None),
+        StubMediaInspector(),
+    )
+    _, trace_3 = agent_3.solve_case(req_01)
+    assert len(fake_sdk_3.models.calls) == 1
+    assert trace_3.attempts == 1
+    assert trace_3.escalated is False
+    store.close()
