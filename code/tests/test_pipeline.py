@@ -1144,11 +1144,16 @@ def test_visually_gated_case_auto_injects_inspected_creatives_and_excludes_disqu
         "rationale": "Excluded ad_219 (black shoe) via solve_allocation_tool and funded approved white-SKU ad_218.",
     }
 
+    gate_78_payload = {
+        "requirement_summary": "White SKU trafficking handoff requires light white upper and contrasting Swoosh.",
+        "approvals": [
+            {"ad_variant_id": "ad_218", "approved": True, "reason": "White shoe matches.", "cited_evidence": ["light white upper"]},
+            {"ad_variant_id": "ad_219", "approved": False, "reason": "All-black shoe violates rule.", "cited_evidence": ["black leather upper"]},
+        ],
+    }
+
     fake_sdk = FakeGenAIClient([
-        _make_fake_response(
-            text="",
-            function_calls=[{"name": "solve_allocation_tool", "args": {"exclude_ads": ["ad_219"]}}],
-        ),
+        _make_fake_response(json.dumps(gate_78_payload)),
         _make_fake_response(json.dumps(valid_78_payload)),
     ])
     inspector = CaseMediaStubInspector()
@@ -1158,10 +1163,11 @@ def test_visually_gated_case_auto_injects_inspected_creatives_and_excludes_disqu
     plan, trace = agent.solve_case(req_78)
 
     assert inspector.case_media_calls == 1
-    first_prompt = _prompt_text(fake_sdk.models.calls[0]["contents"])
-    assert '"inspected_creatives"' in first_prompt
-    assert "All-black Air Monarch IV shoe" in first_prompt
-    assert "solve_allocation_tool(exclude_ads=[...])" in first_prompt
+    strategist_prompt = _prompt_text(fake_sdk.models.calls[1]["contents"])
+    assert '"inspected_creatives"' in strategist_prompt
+    assert '"creative_approval_verdicts"' in strategist_prompt
+    assert "All-black Air Monarch IV shoe" in strategist_prompt
+    assert "solve_allocation_tool(exclude_ads=[...])" in strategist_prompt
     assert [(a.ad_variant_id, a.scope.scope_id, a.allocation_usd) for a in plan.allocations] == [
         ("ad_218", "scope_1104", 125.0)
     ]
@@ -1170,10 +1176,7 @@ def test_visually_gated_case_auto_injects_inspected_creatives_and_excludes_disqu
     # Also verify graceful fallback to inspect_asset when inspect_case_media doesn't exist
     stub_inspector = StubMediaInspector()
     fake_fallback_sdk = FakeGenAIClient([
-        _make_fake_response(
-            text="",
-            function_calls=[{"name": "solve_allocation_tool", "args": {"exclude_ads": ["ad_219"]}}],
-        ),
+        _make_fake_response(json.dumps(gate_78_payload)),
         _make_fake_response(json.dumps(valid_78_payload)),
     ])
     fallback_agent = CampaignAgent(
@@ -1181,7 +1184,7 @@ def test_visually_gated_case_auto_injects_inspected_creatives_and_excludes_disqu
     )
     fallback_plan, fallback_trace = fallback_agent.solve_case(req_78)
     assert len(stub_inspector.inspect_calls) >= 2
-    assert '"inspected_creatives"' in _prompt_text(fake_fallback_sdk.models.calls[0]["contents"])
+    assert '"inspected_creatives"' in _prompt_text(fake_fallback_sdk.models.calls[1]["contents"])
     assert fallback_trace.verification.passed is True
     assert fallback_plan.allocations[0].ad_variant_id == "ad_218"
     store.close()

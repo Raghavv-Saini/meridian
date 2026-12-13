@@ -286,11 +286,12 @@ class GeminiClient:
         """Execute a single Gemini generate_content call with throttling, retries, and usage logging."""
         sdk_client = self._get_sdk_client()
         resolved_model = model or self.model_for_stage(stage)
+        is_gemma = resolved_model.lower().startswith("gemma")
         gen_config = self._build_config(
             system_instruction=system_instruction,
             tools=tools,
-            response_mime_type=response_mime_type,
-            response_schema=response_schema,
+            response_mime_type=None if is_gemma else response_mime_type,
+            response_schema=None if is_gemma else response_schema,
             temperature=temperature,
             max_output_tokens=max_output_tokens,
             automatic_function_calling=automatic_function_calling,

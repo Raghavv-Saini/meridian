@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from accountant import compute_decision_metrics, evaluate_ab_tests, solve_allocation
+from calculator import parse_test_schedule_feasibility
 from config import Config
 from db_loader import EvidenceStore
 from media_inspector import MediaInspector
@@ -37,6 +38,9 @@ from verifier import verify_case_plan
 logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "strategist_system.md"
+DEFAULT_CREATIVE_APPROVAL_PROMPT_PATH = (
+    Path(__file__).resolve().parent / "prompts" / "creative_approval.md"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -547,6 +551,11 @@ def _reconcile_comparisons_feasibility(
 ) -> list[ComparisonItem]:
     has_pricing = _has_explicit_test_pricing(request, raw_evidence)
     explicit_pricing = parse_explicit_test_pricing(request, raw_evidence)
+    schedule = parse_test_schedule_feasibility(
+        request,
+        raw_evidence,
+        available_for_test_usd=round(float(unallocated), 2),
+    )
     out: list[ComparisonItem] = []
     for c in comparisons:
         data = c.model_dump(mode="python")
@@ -557,6 +566,17 @@ def _reconcile_comparisons_feasibility(
             data["fits_deadline"] = None
         else:
             est = data.get("estimated_cost_usd")
+            matched_slot: dict[str, Any] | None = None
+            if schedule is not None and schedule.get("slots"):
+                slots = schedule["slots"]
+                if est is not None and float(est) > 0:
+                    for s in slots:
+                        if abs(float(s["estimated_cost_usd"]) - float(est)) <= 0.01:
+                            matched_slot = s
+                            break
+                if matched_slot is None:
+                    matched_slot = schedule.get("recommended_slot")
+
             if explicit_pricing is not None:
                 expected_cost = float(explicit_pricing["estimated_cost_usd"])
                 if est is None or float(est) <= 0 or abs(float(est) - expected_cost) > 0.01:
@@ -565,6 +585,12 @@ def _reconcile_comparisons_feasibility(
                 data["estimated_cost_usd"] = round(float(est), 2)
                 data["available_for_test_usd"] = avail
                 data["fits_budget"] = (avail + 0.01) >= float(est)
+            elif matched_slot is not None and float(matched_slot.get("estimated_cost_usd") or 0) > 0:
+                slot_cost = round(float(matched_slot["estimated_cost_usd"]), 2)
+                avail = round(float(unallocated), 2)
+                data["estimated_cost_usd"] = slot_cost
+                data["available_for_test_usd"] = avail
+                data["fits_budget"] = (avail + 0.01) >= slot_cost
             elif not has_pricing or est is None or float(est) <= 0:
                 data["estimated_cost_usd"] = None
                 data["available_for_test_usd"] = None
@@ -574,6 +600,13 @@ def _reconcile_comparisons_feasibility(
                 data["estimated_cost_usd"] = round(float(est), 2)
                 data["available_for_test_usd"] = avail
                 data["fits_budget"] = (avail + 0.01) >= float(est)
+
+            # Deterministic fits_deadline: only set when the request states an explicit test
+            # deadline AND a deterministic schedule can be computed from evidence.
+            if matched_slot is not None and matched_slot.get("fits_deadline") is not None:
+                data["fits_deadline"] = bool(matched_slot["fits_deadline"])
+            else:
+                data["fits_deadline"] = None
         out.append(ComparisonItem(**data))
     return out
 
@@ -776,6 +809,7 @@ def _build_dossier_prompt(
     retrieved_source_ids: list[str],
     prose_constraints: dict[str, Any] | None = None,
     inspected_creatives: dict[str, Any] | None = None,
+    creative_approval_verdicts: dict[str, Any] | None = None,
 ) -> str:
     """Serialize the cutoff-verified Evidence Dossier and baseline into a Strategist user prompt."""
     deliveries_compact = [
@@ -848,11 +882,25 @@ def _build_dossier_prompt(
         dossier["extracted_prose_constraints"] = prose_constraints
     if inspected_creatives:
         dossier["inspected_creatives"] = inspected_creatives
+    if creative_approval_verdicts:
+        dossier["creative_approval_verdicts"] = creative_approval_verdicts
+
+    gate_note = ""
+    if creative_approval_verdicts:
+        gate_note = (
+            "- CREATIVE APPROVAL GATE ALREADY APPLIED: `creative_approval_verdicts` lists the "
+            "per-ad compliance verdicts grounded in `inspected_creatives`, and `baseline_allocation` "
+            "has ALREADY been recomputed deterministically via `solve_allocation_tool(exclude_ads=...)` "
+            "to exclude every `approved: false` ad. Keep those exact allocations, explain every "
+            "approved/excluded ad with its cited visual/copy/timestamp evidence in `rationale`, and "
+            "do NOT fund any ad marked `approved: false`.\n"
+        )
 
     return (
         "Analyze the verified as_of Evidence Dossier below and produce the final campaign plan.\n"
         "EFFICIENCY & COMPLETENESS RULES:\n"
-        "- `baseline_allocation` was ALREADY computed deterministically from numeric spend caps, "
+        + gate_note
+        + "- `baseline_allocation` was ALREADY computed deterministically from numeric spend caps, "
         "shared multi-ad caps, bounded-pending worst-case checks, capacity limits, and primary/secondary "
         "guardrails; if a metric has `bounded_pending_authorized: true`, it ALREADY cleared the worst-case "
         "bound — do NOT exclude it! However, `baseline_allocation` does NOT check qualitative creative, "
@@ -1210,6 +1258,171 @@ def _restore_baseline_allocations(
     )
 
 
+def _build_creative_approval_payload(
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    metrics: list[dict[str, Any]],
+    inspected_creatives: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build compact grounded payload for per-ad creative/visual/copy/language compliance review."""
+    if not inspected_creatives:
+        return None
+
+    scope_lang_by_id: dict[str, str | None] = {
+        str(s.get("scope_id")): s.get("language")
+        for s in raw_evidence.get("scopes", [])
+        if s.get("scope_id")
+    }
+    copy_by_ad: dict[str, dict[str, Any]] = {}
+    langs_by_ad: dict[str, set[str]] = {}
+    for d in raw_evidence.get("deliveries", []):
+        ad_id = str(d.get("ad_id") or "")
+        if not ad_id:
+            continue
+        if ad_id not in copy_by_ad:
+            copy_by_ad[ad_id] = {
+                "ad_copy": d.get("ad_copy"),
+                "cta": d.get("cta"),
+                "media_path": d.get("media_path"),
+            }
+        lang = scope_lang_by_id.get(str(d.get("scope_id") or ""))
+        if lang:
+            langs_by_ad.setdefault(ad_id, set()).add(str(lang))
+
+    for m in metrics:
+        ad_id = str(m.get("ad_variant_id") or "")
+        lang = scope_lang_by_id.get(str((m.get("scope") or {}).get("scope_id") or ""))
+        if ad_id and lang:
+            langs_by_ad.setdefault(ad_id, set()).add(str(lang))
+
+    candidates: list[dict[str, Any]] = []
+    for ad_id, info in sorted(inspected_creatives.items()):
+        if not isinstance(info, dict):
+            continue
+        meta = copy_by_ad.get(ad_id, {})
+        candidates.append(
+            {
+                "ad_variant_id": ad_id,
+                "ad_copy": info.get("ad_copy") if info.get("ad_copy") is not None else meta.get("ad_copy"),
+                "cta": info.get("cta") if info.get("cta") is not None else meta.get("cta"),
+                "media_path": info.get("media_path") if info.get("media_path") is not None else meta.get("media_path"),
+                "scope_languages": sorted(langs_by_ad.get(ad_id, set())),
+                "played_window_sec": info.get("played_window_sec"),
+                "inspected_creative": info.get("inspection") or info.get("inspected_creative") or info,
+            }
+        )
+    if not candidates:
+        return None
+
+    limit_notes = [
+        {
+            "limit_id": n.get("limit_id"),
+            "ad_id": n.get("ad_id"),
+            "reported_on": n.get("reported_on"),
+            "effective_on": n.get("effective_on"),
+            "reason": n.get("reason"),
+        }
+        for n in raw_evidence.get("visible_limit_notes", [])
+    ]
+    return {
+        "case_id": request.get("case_id"),
+        "as_of": request.get("as_of"),
+        "question": request.get("question"),
+        "brief_text": raw_evidence.get("brief_text", ""),
+        "active_limit_notes": limit_notes,
+        "candidates": candidates,
+    }
+
+
+def run_creative_approval_gate(
+    client: Any,
+    config: Config,
+    request: dict[str, Any],
+    raw_evidence: dict[str, Any],
+    metrics: list[dict[str, Any]],
+    inspected_creatives: dict[str, Any],
+) -> tuple[dict[str, Any] | None, UsageRecord | None]:
+    """Run one structured per-ad creative compliance check on STRONG_MODEL.
+
+    Returns (verdicts_dict, usage_record) or (None, None) if not applicable or unparseable.
+    """
+    if client is None or not hasattr(client, "generate"):
+        return None, None
+    payload = _build_creative_approval_payload(request, raw_evidence, metrics, inspected_creatives)
+    if payload is None:
+        return None, None
+
+    candidate_ids = {c["ad_variant_id"] for c in payload["candidates"]}
+    prompt_text = (
+        DEFAULT_CREATIVE_APPROVAL_PROMPT_PATH.read_text(encoding="utf-8").strip()
+        if DEFAULT_CREATIVE_APPROVAL_PROMPT_PATH.exists()
+        else (
+            "Evaluate each candidate ad against the creative/placement requirements and return JSON: "
+            '{"requirement_summary":"...","approvals":[{"ad_variant_id":"...","approved":true,"reason":"...","cited_evidence":[]}]}'
+        )
+    )
+    user_content = (
+        "Review every candidate ad below against the active creative, placement, visual, copy, "
+        "played-window, CTA, and language requirements and return ONLY the JSON verdicts.\n\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+    )
+    model_name = config.creative_gate_model or config.strong_model or config.fast_model
+    try:
+        resp = client.generate(
+            user_content,
+            stage="creative_gate",
+            model=model_name,
+            system_instruction=prompt_text,
+            response_mime_type="application/json",
+            temperature=0.0,
+            case_id=request.get("case_id"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s: creative approval gate failed: %s", request.get("case_id"), exc)
+        return None, None
+
+    parsed = _extract_json_object(getattr(resp, "text", "") or "")
+    usage_rec = getattr(resp, "usage", None)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("approvals"), list):
+        return None, usage_rec
+
+    approvals: list[dict[str, Any]] = []
+    seen_ads: set[str] = set()
+    for item in parsed["approvals"]:
+        if not isinstance(item, dict):
+            continue
+        ad_id = str(item.get("ad_variant_id") or item.get("ad_id") or "").strip()
+        approved = item.get("approved")
+        if ad_id not in candidate_ids or ad_id in seen_ads or not isinstance(approved, bool):
+            continue
+        seen_ads.add(ad_id)
+        cited = item.get("cited_evidence")
+        approvals.append(
+            {
+                "ad_variant_id": ad_id,
+                "approved": approved,
+                "reason": str(item.get("reason") or "").strip(),
+                "cited_evidence": [str(x) for x in cited] if isinstance(cited, list) else [],
+            }
+        )
+
+    if not approvals:
+        return None, usage_rec
+
+    excluded_ads = sorted(a["ad_variant_id"] for a in approvals if not a["approved"])
+    approved_ads = sorted(a["ad_variant_id"] for a in approvals if a["approved"])
+    return (
+        {
+            "requirement_summary": str(parsed.get("requirement_summary") or "").strip(),
+            "model_used": model_name,
+            "approvals": approvals,
+            "approved_ads": approved_ads,
+            "excluded_ads": excluded_ads,
+        },
+        usage_rec,
+    )
+
+
 # ---------------------------------------------------------------------------
 # CampaignAgent
 # ---------------------------------------------------------------------------
@@ -1380,6 +1593,34 @@ class CampaignAgent:
             self.media_inspector,
             inspected_creatives=inspected_creatives or None,
         )
+
+        checklist = build_case_checklist(request, raw_evidence)
+
+        # 4b. Deterministic per-ad creative compliance gate -> solve_allocation_tool(exclude_ads=...)
+        creative_approval_verdicts: dict[str, Any] | None = None
+        if inspected_creatives and checklist.get("needs_visual_approval"):
+            creative_approval_verdicts, gate_usage = run_creative_approval_gate(
+                self.client,
+                self.config,
+                request,
+                raw_evidence,
+                metrics,
+                inspected_creatives,
+            )
+            if gate_usage is not None:
+                direct_usage.append(gate_usage)
+            if creative_approval_verdicts is not None and creative_approval_verdicts["excluded_ads"]:
+                merged_excl = sorted(
+                    set(prose_constraints.get("exclude_ads") or [])
+                    | set(creative_approval_verdicts["excluded_ads"])
+                )
+                baseline_allocation = toolset.solve_allocation_tool(
+                    exclude_scopes=prose_constraints.get("exclude_scopes") or None,
+                    exclude_ads=merged_excl,
+                    extra_scope_caps=prose_constraints.get("extra_scope_caps") or None,
+                    extra_ad_caps=prose_constraints.get("extra_ad_caps") or None,
+                )
+
         tools = toolset.as_callables()
         tool_handlers = {fn.__name__: fn for fn in tools}
 
@@ -1392,8 +1633,8 @@ class CampaignAgent:
             retrieved_source_ids=retrieved_source_ids,
             prose_constraints=prose_constraints or None,
             inspected_creatives=inspected_creatives or None,
+            creative_approval_verdicts=creative_approval_verdicts,
         )
-        checklist = build_case_checklist(request, raw_evidence)
 
         # 5. Strategist generation + deterministic verifier & targeted checklist repair loop
         max_repairs = max(0, int(self.config.max_repair_retries))
@@ -1435,17 +1676,33 @@ class CampaignAgent:
 
             missing_items: list[tuple[str, str]] = []
             if parsed_plan is not None:
-                # Guard against silent baseline drift when no solve_allocation_tool override was used
-                # (skip overwrite on visual-approval cases where inspected_creatives can disqualify baseline)
-                if (
-                    not checklist.get("needs_visual_approval")
-                    and _allocations_signature(parsed_plan.allocations)
-                    != _allocations_signature(baseline_allocation.get("allocations", []))
-                    and not _has_allocation_override_tool_call(toolset.tool_calls)
+                # Guard against silent baseline drift when no solve_allocation_tool override was used.
+                # When creative_approval_verdicts ran, baseline_allocation ALREADY includes the
+                # deterministic exclude_ads solve, so enforce it unconditionally against LLM drift.
+                gate_excluded = set(
+                    (creative_approval_verdicts or {}).get("excluded_ads") or []
+                )
+                funds_gate_excluded = any(
+                    a.ad_variant_id in gate_excluded for a in parsed_plan.allocations
+                )
+                alloc_drifted = _allocations_signature(parsed_plan.allocations) != _allocations_signature(
+                    baseline_allocation.get("allocations", [])
+                )
+                if funds_gate_excluded or (
+                    alloc_drifted
+                    and (
+                        creative_approval_verdicts is not None
+                        or (
+                            not checklist.get("needs_visual_approval")
+                            and not _has_allocation_override_tool_call(toolset.tool_calls)
+                        )
+                    )
                 ):
                     logger.info(
-                        "%s: restoring baseline allocations (model drifted without solve_allocation_tool override)",
+                        "%s: restoring deterministic baseline allocations (creative_gate=%s, funds_excluded=%s)",
                         case_id,
+                        creative_approval_verdicts is not None,
+                        funds_gate_excluded,
                     )
                     parsed_plan = _restore_baseline_allocations(
                         parsed_plan, baseline_allocation, float(request.get("budget_usd") or 0.0)

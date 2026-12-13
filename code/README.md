@@ -13,11 +13,11 @@ cp .env.example .env   # or export variables directly; never commit real keys
 | Variable | Purpose | Default |
 |---|---|---|
 | `GEMINI_API_KEY` | Google AI Studio key (`GOOGLE_API_KEY` also read) | required |
-| `FAST_MODEL` | Strategist default model | `gemini-2.5-flash` |
-| `STRONG_MODEL` | Escalation/repair model | `gemini-2.5-pro` |
-| `MEDIA_MODEL` | Image/video inspector | `gemini-2.5-flash` |
-| `EVAL_MODEL` | LLM judge | `gemini-2.5-flash` |
-| `EXTRACTOR_MODEL` | Stage-1 prose extractor | `gemini-2.5-flash` |
+| `FAST_MODEL` | Strategist default model | `gemini-3.5-flash-lite` |
+| `STRONG_MODEL` | Escalation/repair model | `gemini-3.5-flash` |
+| `MEDIA_MODEL` | Image/video inspector | `gemini-3.5-flash-lite` |
+| `EVAL_MODEL` | LLM judge | `gemini-3.5-flash-lite` |
+| `EXTRACTOR_MODEL` | Stage-1 prose extractor | `gemini-3.5-flash-lite` |
 
 Feature flags (V1-V6):
 - V1 `ENABLE_STAGE1_EXTRACTOR=true|false` (default false): constraint extractor before the Accountant.

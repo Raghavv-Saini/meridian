@@ -851,7 +851,7 @@ def _rank_key(request: dict[str, Any], metric: dict[str, Any]) -> tuple:
     if objective == "net_value":
         if metric.get("full_budget_alternative") or _is_full_budget_projected_request(request):
             return (-raw, ad, scope)
-        # Each new dollar earns the observed net contribution per dollar (case_12).
+        # Each new dollar earns the observed net contribution per dollar.
         per_dollar = raw / spend if spend else float("inf")
         return (-per_dollar, -raw, ad, scope)
     # max_confirmed_outcomes: confirmed outcomes per dollar, then raw volume

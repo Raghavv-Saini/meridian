@@ -21,6 +21,7 @@ if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
 from accountant import compute_decision_metrics, evaluate_ab_tests, solve_allocation  # noqa: E402
+from calculator import parse_test_schedule_feasibility  # noqa: E402
 from config import Config, EvalLlmMode, estimate_cost_usd  # noqa: E402
 from db_loader import EvidenceStore  # noqa: E402
 from llm_client import GeminiClient  # noqa: E402
@@ -930,15 +931,84 @@ def evaluate_case(
                 continue
         hard_errors.append(err)
 
-    warnings: list[str] = []
-    for w in verification.warnings:
-        if (
-            "request mentions test pricing" in w
-            and not _has_non_budget_test_pricing(request, raw_evidence)
-        ):
-            continue
-        warnings.append(w)
+    warnings: list[str] = list(verification.warnings)
     extra_errors, extra_warnings = _extra_plan_checks(plan, request, raw_evidence)
+
+    # Honesty check (a): deterministic test schedule / fits_deadline check
+    schedule = parse_test_schedule_feasibility(
+        request,
+        raw_evidence,
+        available_for_test_usd=float(plan.unallocated_budget_usd),
+    )
+    for idx, comp in enumerate(plan.comparisons):
+        if comp.status != "proposed":
+            continue
+        if schedule is None or not schedule.get("slots"):
+            if comp.fits_deadline is not None:
+                extra_warnings.append(
+                    (
+                        "reasoning",
+                        f"comparisons[{idx}]: sets fits_deadline={comp.fits_deadline} without an explicit test schedule/deadline in request",
+                    )
+                )
+        else:
+            slots = schedule["slots"]
+            matched_slot = None
+            if comp.estimated_cost_usd is not None:
+                for s in slots:
+                    if abs(float(s["estimated_cost_usd"]) - float(comp.estimated_cost_usd)) <= 0.01:
+                        matched_slot = s
+                        break
+            if matched_slot is None:
+                matched_slot = schedule.get("recommended_slot")
+            if matched_slot is not None and matched_slot.get("fits_deadline") is not None:
+                expected_fd = bool(matched_slot["fits_deadline"])
+                if comp.fits_deadline is not None and bool(comp.fits_deadline) != expected_fd:
+                    extra_warnings.append(
+                        (
+                            "decision",
+                            f"comparisons[{idx}]: fits_deadline={comp.fits_deadline} disagrees with deterministic calendar "
+                            f"({matched_slot.get('completion_date')} vs {schedule.get('target_deadline')})",
+                        )
+                    )
+
+    # Honesty check (b) & (c): compare final allocations against deterministic baseline
+    has_override_tool = any(
+        tc.get("name") == "solve_allocation_tool"
+        and (
+            bool((tc.get("args") or {}).get("exclude_ads"))
+            or bool((tc.get("args") or {}).get("custom_caps"))
+        )
+        for tc in tool_calls
+    )
+    plan_sig = sorted(
+        (a.ad_variant_id, a.scope.scope_id, round(float(a.allocation_usd), 2))
+        for a in plan.allocations
+    )
+    base_sig = sorted(
+        (
+            str(a["ad_variant_id"]),
+            str(a["scope"]["scope_id"]),
+            round(float(a["allocation_usd"]), 2),
+        )
+        for a in baseline_alloc.get("allocations", [])
+    )
+    base_unalloc = round(float(baseline_alloc.get("unallocated_budget_usd") or 0.0), 2)
+    if plan_sig != base_sig and not has_override_tool:
+        extra_warnings.append(
+            (
+                "decision",
+                "allocation differs from deterministic baseline without an explicit solve_allocation_tool exclusion/override call",
+            )
+        )
+    if float(plan.unallocated_budget_usd) > base_unalloc + 1.0 and not has_override_tool:
+        extra_warnings.append(
+            (
+                "decision",
+                f"leaves ${float(plan.unallocated_budget_usd):.2f} unallocated while deterministic baseline funds "
+                f"${float(plan.unallocated_budget_usd) - base_unalloc:.2f} more",
+            )
+        )
 
     axis_grades: dict[str, str] = {"evidence": "PASS", "reasoning": "PASS", "decision": "PASS"}
 
@@ -990,7 +1060,7 @@ def evaluate_case(
                 user_payload = _build_judge_payload(
                     request, raw_evidence, computed_metrics, baseline_alloc, ab_results, plan, verification
                 )
-                model_name = config.eval_model if config is not None else "gemini-2.5-flash"
+                model_name = config.eval_model if config is not None else "gemini-3.5-flash-lite"
                 resp = client.generate(
                     user_payload,
                     stage="eval",
@@ -1352,6 +1422,19 @@ def render_usage_report_md(agg: dict[str, Any], source_label: str) -> str:
         f"| **${overall['cost_per_request_usd']:.6f}** |"
     )
     lines.append("")
+
+    if len(models) > 1:
+        lines.extend(
+            [
+                "## Run & Model Disclosure",
+                "",
+                "- This run combines traces across multiple Google AI Studio Free Tier models "
+                f"({', '.join(f'`{m}`' for m in models)}) due to checkpoint-resumed execution and targeted case reruns.",
+                "- All calls were executed on Google AI Studio Free Tier (`$0` out-of-pocket); "
+                "estimated USD costs above reflect published per-token reference rates in `code/config.py`.",
+                "",
+            ]
+        )
 
     if by_stage:
         lines.extend(
