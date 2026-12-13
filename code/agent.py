@@ -806,6 +806,14 @@ def _build_dossier_prompt(
             "evidence_ids": m.get("evidence_ids", []),
             "secondary_windows": m.get("secondary_windows", []),
             "pending_settles_on": m.get("pending_settles_on", []),
+            **(
+                {
+                    "bounded_pending_authorized": m["bounded_pending_authorized"],
+                    "bounded_pending_details": m.get("bounded_pending_details"),
+                }
+                if m.get("bounded_pending_authorized") is not None
+                else {}
+            ),
         }
         for m in metrics
     ]
@@ -845,10 +853,10 @@ def _build_dossier_prompt(
         "Analyze the verified as_of Evidence Dossier below and produce the final campaign plan.\n"
         "EFFICIENCY & COMPLETENESS RULES:\n"
         "- `baseline_allocation` was ALREADY computed deterministically from numeric spend caps, "
-        "capacity limits, and primary/secondary guardrails; it does NOT check qualitative creative, "
-        "visual, framing, copy, CTA, or playback-window approval rules. DO NOT call "
-        "`solve_allocation_tool` unless the request prose or `active_ad_limits.reason` adds an "
-        "exclusion, disqualification, or extra cap not already reflected in `baseline_allocation`.\n"
+        "shared multi-ad caps, bounded-pending worst-case checks, capacity limits, and primary/secondary "
+        "guardrails; if a metric has `bounded_pending_authorized: true`, it ALREADY cleared the worst-case "
+        "bound — do NOT exclude it! However, `baseline_allocation` does NOT check qualitative creative, "
+        "visual, framing, copy, CTA, or playback-window approval rules.\n"
         "- VISUAL / CREATIVE PLACEMENT APPROVAL CHECK: Whenever `active_ad_limits.reason` or "
         "`request.question` states a visual, framing, SKU/finish, copy, language, CTA, or "
         "playback-window approval requirement, compare EVERY candidate ad against "
@@ -1428,8 +1436,10 @@ class CampaignAgent:
             missing_items: list[tuple[str, str]] = []
             if parsed_plan is not None:
                 # Guard against silent baseline drift when no solve_allocation_tool override was used
+                # (skip overwrite on visual-approval cases where inspected_creatives can disqualify baseline)
                 if (
-                    _allocations_signature(parsed_plan.allocations)
+                    not checklist.get("needs_visual_approval")
+                    and _allocations_signature(parsed_plan.allocations)
                     != _allocations_signature(baseline_allocation.get("allocations", []))
                     and not _has_allocation_override_tool_call(toolset.tool_calls)
                 ):
